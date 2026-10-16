@@ -31,7 +31,7 @@ const phoneErrors = [];
 const phoneSendResults = [];
 const phoneEditResults = [];
 const phoneThreadOperationResults = [];
-const nativeTraeRequestIds = [9101, 9102, 9103];
+const nativeVSCodeRequestIds = [9101, 9102, 9103];
 let paginationThreadId = null;
 let titleGenerationContext = null;
 
@@ -91,21 +91,21 @@ try {
       line.method === "item/completed" &&
       line.params?.item?.type === "userMessage" &&
       line.params.item.clientId === steerRequest.params.clientUserMessageId
-    ), 5000, "Trae steer userMessage lifecycle");
+    ), 5000, "VSCode steer userMessage lifecycle");
     const matchingParentEvents = parentLines.filter((line) =>
       ["item/started", "item/completed"].includes(line.method) &&
       line.params?.item?.type === "userMessage" &&
       line.params.item.clientId === steerRequest.params.clientUserMessageId
     );
-    assert(matchingParentEvents.filter((line) => line.method === "item/started").length === 1, "Trae 必须收到且只收到一次 steer item/started");
-    assert(matchingParentEvents.filter((line) => line.method === "item/completed").length === 1, "Trae 必须收到且只收到一次 steer item/completed");
+    assert(matchingParentEvents.filter((line) => line.method === "item/started").length === 1, "VSCode 必须收到且只收到一次 steer item/started");
+    assert(matchingParentEvents.filter((line) => line.method === "item/completed").length === 1, "VSCode 必须收到且只收到一次 steer item/completed");
 
     const displayEvents = parentLines.filter((line) =>
       line.method === "item/started" &&
       line.params?.item?.type === "steeringUserMessage" &&
       line.params.item.clientUserMessageId === steerRequest.params.clientUserMessageId
     );
-    assert(displayEvents.length === 1, "Trae 必须收到且只收到一次可见 steeringUserMessage");
+    assert(displayEvents.length === 1, "VSCode 必须收到且只收到一次可见 steeringUserMessage");
     const displayItem = displayEvents[0].params.item;
     assert(displayItem.status === "pending", "手机中途消息必须先按扩展协议投影为 pending");
     assert(Array.isArray(displayItem.input) && displayItem.input.some((entry) => entry?.text === "手机追加：保持当前 turn"), "可见 steeringUserMessage 必须保留原始输入");
@@ -133,7 +133,7 @@ try {
       else liveReducerItems.push(item);
     }
     assert(
-      traeVisibleUserTexts(liveReducerItems).filter((text) => text === "手机追加：保持当前 turn").length === 1,
+      vscodeVisibleUserTexts(liveReducerItems).filter((text) => text === "手机追加：保持当前 turn").length === 1,
       "按扩展 reducer 归并后，手机中途消息必须恰好形成一个可见 user-message"
     );
 
@@ -156,7 +156,7 @@ try {
       assert(projected.clientUserMessageId === steerRequest.params.clientUserMessageId && projected.status === "accepted", "历史 steering 投影必须关联同一 clientUserMessageId");
       assert(items.filter((item) => item?.type === "steeringUserMessage" && item.clientUserMessageId === steerRequest.params.clientUserMessageId).length === 1, "重复读取线程快照不能叠加 steering 投影");
       assert(items.filter((item) => item?.type === "userMessage").length === 2, "历史投影不能复制初始或中途 canonical userMessage");
-      assert(traeVisibleUserTexts(items).filter((text) => text === "手机追加：保持当前 turn").length === 1, "历史快照经扩展 reducer 归并后，中途消息必须恰好可见一次");
+      assert(vscodeVisibleUserTexts(items).filter((text) => text === "手机追加：保持当前 turn").length === 1, "历史快照经扩展 reducer 归并后，中途消息必须恰好可见一次");
     }
   });
 
@@ -419,14 +419,14 @@ try {
       line.method === "item/completed" &&
       line.params?.item?.type === "userMessage" &&
       line.params.item.clientId === firstClientId
-    ), 5000, "Trae turn/start userMessage lifecycle");
+    ), 5000, "VSCode turn/start userMessage lifecycle");
     const matchingParentEvents = parentLines.filter((line) =>
       ["item/started", "item/completed"].includes(line.method) &&
       line.params?.item?.type === "userMessage" &&
       line.params.item.clientId === firstClientId
     );
-    assert(matchingParentEvents.filter((line) => line.method === "item/started").length === 1, "Trae 必须收到且只收到一次 turn/start userMessage item/started");
-    assert(matchingParentEvents.filter((line) => line.method === "item/completed").length === 1, "Trae 必须收到且只收到一次 turn/start userMessage item/completed");
+    assert(matchingParentEvents.filter((line) => line.method === "item/started").length === 1, "VSCode 必须收到且只收到一次 turn/start userMessage item/started");
+    assert(matchingParentEvents.filter((line) => line.method === "item/completed").length === 1, "VSCode 必须收到且只收到一次 turn/start userMessage item/completed");
     const officialUser = phoneState.messages.find((m) =>
       m.role === "user" &&
       (String(m.meta?.clientUserMessageId || "") === firstClientId || String(m.meta?.clientId || "") === firstClientId)
@@ -538,7 +538,7 @@ try {
     await waitForPhoneState((state) => state.currentThreadId === "thread-a" &&
       hasMessage((message) => message.role === "user" && String(message.text || "") === "请实现复杂同步测试"));
     await parentRequest(106, "test/second-approval");
-    const requestIds = [9001, 9002, 9003, ...nativeTraeRequestIds];
+    const requestIds = [9001, 9002, 9003, ...nativeVSCodeRequestIds];
     await waitFor(() => requestIds.every((id) => parentLines.some((line) => line.id === id && line.method)), 5000, "desktop requests");
     sendPhone({ type: "state:request" });
     await delay(200);
@@ -1173,7 +1173,7 @@ try {
     assert(cardIndex > finalIndex, "完成态 diff 卡片应跟在同 turn 最终助手回复之后");
     const timing = phoneState.turnTimings.find((entry) => entry.threadId === "thread-a" && entry.turnId === "turn-a");
     const completedTurn = parentLines.find((line) => line.method === "turn/completed" && line.params?.turn?.id === "turn-a")?.params?.turn;
-    assert(completedTurn, "Trae stdout 必须收到当前版完整 turn/completed");
+    assert(completedTurn, "VSCode stdout 必须收到当前版完整 turn/completed");
     assert(timing.startedAt > 1e12 && timing.completedAt > 1e12, "当前版秒级 Turn 时间戳必须归一化为手机毫秒时间戳");
     assert(timing.completedAt > timing.startedAt, "turnTimings 完成时间必须晚于开始时间");
     assert(timing.startedAt === completedTurn.startedAt * 1000, "turnTimings.startedAt 必须来自当前版 turn.startedAt");
@@ -1337,7 +1337,7 @@ try {
     );
   });
 
-  await runStep("手机新会话只发图片时 Trae 可显示且保留预览元数据", async () => {
+  await runStep("手机新会话只发图片时 VSCode 可显示且保留预览元数据", async () => {
     sendPhone({ type: "thread:new" });
     await waitForPhoneState((state) => state.currentThreadId === null && state.busy === false);
     const uploadsBeforeImageSend = new Set(await fs.readdir(path.join(phoneStateDir, "uploads")));
@@ -1378,7 +1378,7 @@ try {
     }, 5000, "image-only phone turn/start");
     assert(countRequests(await readFakeLog(), "turn/start") >= startCountBefore + 1, "纯图片发送必须启动 turn");
     assert(startRequest.params?.input?.length === 2, "纯图片 turn/start 应包含空 text 和一张图片");
-    assert(startRequest.params.input[0]?.type === "text" && startRequest.params.input[0]?.text === "", "纯图片消息必须先补空 text，供 Trae 渲染用户消息");
+    assert(startRequest.params.input[0]?.type === "text" && startRequest.params.input[0]?.text === "", "纯图片消息必须先补空 text，供 VSCode 渲染用户消息");
     assert(startRequest.params.input[1]?.type === "localImage" && startRequest.params.input[1]?.path === uploadedPath, "纯图片消息必须保留实际 localImage 输入");
     await parentRequest(107, "test/complete-phone-turn", { threadId: phoneThreadId });
     await waitForPhoneState((state) =>
@@ -1391,12 +1391,12 @@ try {
     assert(messageImages(imageMessages[0]).length === 1, "去重后应保留一张图片预览");
   });
 
-  await runStep("控制响应不污染 Trae stdout", async () => {
+  await runStep("控制响应不污染 VSCode stdout", async () => {
     const leakedControlResponse = parentLines.some((line) =>
       Number(line.id) < 0 ||
       ([9001, 9002, 9003].includes(line.id) && (Object.prototype.hasOwnProperty.call(line, "result") || Object.prototype.hasOwnProperty.call(line, "error")))
     );
-    assert(!leakedControlResponse, "control 响应不能进入 Trae stdout");
+    assert(!leakedControlResponse, "control 响应不能进入 VSCode stdout");
     const currentProxyState = await waitForProxyState((state) => Boolean(state.updatedAt), 1000);
     assert(currentProxyState.controlUrl === proxyState.controlUrl, "代理 control 地址应保持稳定");
   });
@@ -1712,7 +1712,7 @@ try {
     assertIncompleteOrder(phoneState, fixture, "手机桥重启后");
   });
 
-  await runStep("Trae 重启后无需点击会话即可从手机发送", async () => {
+  await runStep("VSCode 重启后无需点击会话即可从手机发送", async () => {
     sendPhone({ type: "thread:open", threadId: "thread-a" });
     await waitForPhoneState((state) => state.currentThreadId === "thread-a" && state.busy === false);
     const previousProxyState = await waitForProxyState((state) => Boolean(state.pid));
@@ -1725,7 +1725,7 @@ try {
 
     const before = await readFakeLog();
     const startCountBefore = countRequestsForThread(before, "turn/start", "thread-a");
-    const text = "Trae 重启后手机直接发送";
+    const text = "VSCode 重启后手机直接发送";
     sendPhone({ type: "message:send", text, images: [] });
     const log = await waitForFakeRequestCountForThread("turn/start", "thread-a", startCountBefore + 1, 10_000);
     const restartRequests = log.filter((entry) => entry.type === "request" && entry.at >= Number(nextProxyState.startedAt ? Date.parse(nextProxyState.startedAt) : 0));
@@ -1775,7 +1775,7 @@ async function startProxy(options = {}) {
     method: "initialize",
     params: {
       clientInfo: {
-        name: "Trae CN",
+        name: "Visual Studio Code",
         title: "Codex Extension",
         version: "26.901.22334"
       },
@@ -2412,7 +2412,7 @@ function currentThread() {
   return phoneState?.threads?.find((thread) => thread.id === phoneState.currentThreadId) || null;
 }
 
-function traeVisibleUserTexts(items) {
+function vscodeVisibleUserTexts(items) {
   const visible = [];
   let initialUserConsumed = false;
   for (const [index, item] of items.entries()) {

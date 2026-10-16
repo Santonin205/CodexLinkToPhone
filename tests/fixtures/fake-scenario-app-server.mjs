@@ -1189,7 +1189,7 @@ async function handleLine(line) {
         }
       }
     });
-    emitNativeTraeRequests();
+    emitNativeVSCodeRequests();
     respond(message.id, { ok: true });
     return;
   }
@@ -2243,7 +2243,7 @@ function threadLifecycleResponse(thread, options = {}) {
   return response;
 }
 
-function emitNativeTraeRequests() {
+function emitNativeVSCodeRequests() {
   emitServerRequest({
     id: nativeRequestIds.mcpElicitation,
     method: "mcpServer/elicitation/request",
@@ -2253,7 +2253,7 @@ function emitNativeTraeRequests() {
       serverName: "test-mcp",
       mode: "form",
       _meta: null,
-      message: "由 Trae 原生处理的 MCP 表单",
+      message: "由 VSCode 原生处理的 MCP 表单",
       requestedSchema: { type: "object", properties: {}, required: [] }
     }
   });
@@ -2268,10 +2268,10 @@ function emitNativeTraeRequests() {
       questions: [{
         id: "choice",
         header: "原生输入",
-        question: "请选择 Trae 原生选项",
+        question: "请选择 VSCode 原生选项",
         isOther: false,
         isSecret: false,
-        options: [{ label: "继续", description: "由 Trae 回答" }]
+        options: [{ label: "继续", description: "由 VSCode 回答" }]
       }]
     }
   });

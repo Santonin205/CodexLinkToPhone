@@ -27,7 +27,7 @@ struct ComponentStatus {
 };
 
 struct ManagerSnapshot {
-    ComponentStatus trae;
+    ComponentStatus vscode;
     ComponentStatus proxy;
     ComponentStatus bridge;
     ComponentStatus publicConnection;

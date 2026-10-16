@@ -25,7 +25,7 @@ async function start(name, real) {
   const dir = path.join(out, `${name}-${Date.now()}`);
   await fs.mkdir(dir);
   const registry = path.join(dir, 'instances');
-  const originalCodex = path.join(process.env.USERPROFILE, '.trae-cn/extensions/openai.chatgpt-26.901.22334/bin/windows-x86_64/codex.exe');
+  const originalCodex = path.join(process.env.USERPROFILE, '.vscode/extensions/openai.chatgpt-26.901.22334/bin/windows-x86_64/codex.exe');
   const env = { ...process.env, ...fixtureEnvironment, CODEX_PHONE_REPO_ROOT: root, CODEX_PROXY_REPO_ROOT: root,
     CODEX_PHONE_REAL_CODEX_EXE: real ? originalCodex : fake, REAL_CODEX_BIN: fake,
     FAKE_NODE: process.execPath, FAKE_SCRIPT: path.join(root, 'tests/fixtures/wire-fixture.mjs'),

@@ -558,7 +558,7 @@ export function createMessagePresentation({ getState, getToken, formatElapsed })
   function stripIdeContext(text) {
     const source = String(text || "");
     if (!/^\s*# Context from my IDE setup:/i.test(source)) return source.trim();
-    const marker = /(?:^|\n)#{1,6}\s+My request for Codex:\s*/i.exec(source);
+    const marker = /(?:^|\n)#{1,6}\s+My request(?: for Codex)?:\s*/i.exec(source);
     if (marker) return source.slice(Number(marker.index || 0) + marker[0].length).trim();
     return source.replace(/^\s*# Context from my IDE setup:\s*[\s\S]*?(?=\n\S)/i, "").trim();
   }

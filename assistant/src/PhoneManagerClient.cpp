@@ -85,7 +85,7 @@ std::optional<std::wstring> DecodeBase64Utf8(std::wstring_view value) {
 
 bool IsTextField(std::wstring_view key) {
     return key == L"message" || key == L"statustext" || key == L"recentaction" ||
-           key == L"recentactionat" || key == L"editorstatus" || key == L"proxystatus";
+           key == L"recentactionat";
 }
 
 std::wstring DecodeTextValue(
@@ -203,15 +203,14 @@ ManagerResult ParseManagerOutput(
     result.snapshot.message = text(L"message");
     result.snapshot.recentAction = text(L"recentaction");
 
-    const bool traeOnline = ParseBool(Field(fields, L"editoronline"), ParseBool(Field(fields, L"traeonline")));
-    auto traeText = text(L"editorstatus");
-    if (traeText.empty()) traeText = text(L"traestatus");
-    if (traeText.empty()) {
-        traeText = traeOnline ? L"运行中" : L"未运行";
+    const bool vscodeOnline = ParseBool(Field(fields, L"vscodeonline"));
+    auto vscodeText = text(L"vscodestatus");
+    if (vscodeText.empty()) {
+        vscodeText = vscodeOnline ? L"运行中" : L"未运行";
     }
-    result.snapshot.trae = {
-        std::move(traeText),
-        ParseLevel(Field(fields, L"traelevel"), traeOnline ? StatusLevel::Ok : StatusLevel::Warning)};
+    result.snapshot.vscode = {
+        std::move(vscodeText),
+        ParseLevel(Field(fields, L"vscodelevel"), vscodeOnline ? StatusLevel::Ok : StatusLevel::Warning)};
 
     const auto proxyMode = Lower(Field(fields, L"proxymode"));
     const bool proxyConfigured = ParseBool(Field(fields, L"proxyconfigured"), proxyMode == L"phone");
@@ -243,13 +242,13 @@ ManagerResult ParseManagerOutput(
     auto bridgeText = text(L"bridgestatus");
     if (bridgeText.empty()) {
         if (paused) {
-            bridgeText = L"已结束（本轮编辑器）";
+            bridgeText = L"已结束（本轮 VSCode）";
         } else if (bridgeRunning && !bridgeHealthy) {
             bridgeText = L"运行中，状态异常";
         } else if (bridgeRunning && bridgeConnected) {
-            bridgeText = L"运行中，已连接编辑器";
+            bridgeText = L"运行中，已连接 VSCode";
         } else if (bridgeRunning) {
-            bridgeText = L"运行中，等待编辑器";
+            bridgeText = L"运行中，等待 VSCode";
         } else {
             bridgeText = L"未运行";
         }
@@ -287,7 +286,7 @@ ManagerResult ParseManagerOutput(
 
     if (fields.empty() && exitCode != 0) {
         const std::wstring failure = exitCode == 2 ? L"管理器忙，稍后自动重试" : L"状态读取失败";
-        result.snapshot.trae = {failure, StatusLevel::Error};
+        result.snapshot.vscode = {failure, StatusLevel::Error};
         result.snapshot.proxy = {failure, StatusLevel::Error};
         result.snapshot.bridge = {failure, StatusLevel::Error};
         result.snapshot.publicConnection = {failure, StatusLevel::Error};

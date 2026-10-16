@@ -31,7 +31,7 @@ const initialSettings = '{\r\n // 用户配置和中文注释\r\n "editor.fontSi
   JSON.stringify(original) + ',\r\n "nested": {"keep": true},\r\n}\r\n';
 await fs.writeFile(settings, initialSettings);
 const productionFiles = [
-  path.join(process.env.APPDATA, 'Trae CN/User/settings.json'),
+  path.join(process.env.APPDATA, 'Code/User/settings.json'),
   path.join(root, 'assistant/data/state.json')
 ];
 async function hash(file) {
@@ -41,12 +41,12 @@ async function hash(file) {
 const hashes = await Promise.all(productionFiles.map(hash));
 const nativeProcessStart = new Date(Date.now() - process.uptime() * 1000).toISOString();
 const primaryPath = path.join(registry, 'isolated-primary.json');
-let sessionId = 'test-trae-session-A';
+let sessionId = 'test-vscode-session-A';
 function proxyState(id = 'isolated-primary') {
   return { mode: 'stdio-tee', instanceId: id, loadedThreadIds: [], pid: process.pid, ppid: process.ppid,
     startedAt: nativeProcessStart, updatedAt: new Date().toISOString(),
     upstreamPid: process.pid, upstreamConnected: true, initialized: true,
-    traePid: process.pid, traeSessionId: sessionId, traeStartedAt: nativeProcessStart };
+    vscodePid: process.pid, vscodeSessionId: sessionId, vscodeStartedAt: nativeProcessStart };
 }
 await fs.writeFile(primaryPath, JSON.stringify(proxyState()));
 const reservation = net.createServer();
@@ -98,7 +98,7 @@ try {
     const value = await invoke('Status'); success(value);
     assert.equal(value.result.status.proxyMode, 'custom');
     assert.equal(value.result.status.proxyConnected, true);
-    assert.equal(value.result.status.traeOnline, true);
+    assert.equal(value.result.status.vscodeOnline, true);
     assert.equal(value.result.status.bridgeRunning, false);
   });
   await pass('Enable', async () => {
@@ -177,11 +177,11 @@ try {
     assert.equal(value.result.status.bridgeRunning, false);
     const stored = await readState();
     assert.equal(stored.proxy.previousCliExecutable, original);
-    assert.equal(stored.pause.traeSessionId, sessionId);
+    assert.equal(stored.pause.vscodeSessionId, sessionId);
     assert.equal(stored.recent.disposition, 'suppressed');
   });
   await pass('AutomaticNextSession', async () => {
-    sessionId = 'test-trae-session-B';
+    sessionId = 'test-vscode-session-B';
     await fs.writeFile(primaryPath, JSON.stringify(proxyState()));
     const value = await invoke('Restart', ['--automatic']); success(value);
     assert.equal(value.result.disposition, 'started');
@@ -271,7 +271,7 @@ try {
     assert.equal(fields.stringEncoding, 'base64-utf8');
     assert.equal(fields.operationSuccess, 'true');
     assert.equal(fields.bridgeRunning, 'false');
-    assert(Buffer.from(fields.message, 'base64').toString('utf8').includes('Trae'));
+    assert(Buffer.from(fields.message, 'base64').toString('utf8').includes('VSCode'));
   });
   await pass('PortOwnerProtected', async () => {
     const sockets = new Set();
@@ -330,45 +330,6 @@ try {
     assert.equal(timedOut.code, 1);
     await marker('relay-disconnected', false);
     success(await invoke('Stop'));
-  });
-  const vscodeSettings = path.join(directory, 'vscode-settings.json');
-  const dualArgs = ['--vscode-settings', vscodeSettings, '--editor', 'all'];
-  await pass('DualEditorIndependentSettings', async () => {
-    await fs.writeFile(settings, initialSettings);
-    await fs.writeFile(vscodeSettings, '{"editor.fontSize":16}');
-    success(await invoke('Enable', dualArgs));
-    success(await invoke('Enable', dualArgs));
-    const stored = await readState();
-    assert.equal(stored.proxies.trae.previousCliExecutable, original);
-    assert.equal(stored.proxies.vscode.previousCliExecutablePresent, false);
-    assert.equal(JSON.parse(await fs.readFile(vscodeSettings, 'utf8'))['chatgpt.cliExecutable'], proxy);
-  });
-  await pass('VSCodeOnlyAutomaticStartup', async () => {
-    const value = {...proxyState(),editorId:'vscode',editorSessionId:'test-vscode-A',editorPid:process.pid};
-    await fs.writeFile(primaryPath, JSON.stringify(value));
-    const started = await invoke('Restart', [...dualArgs, '--automatic', '--proxy-pid', String(process.pid)]);
-    success(started);
-    assert.equal(started.result.status.editorOnline, true);
-    assert.match(started.result.status.editorStatus,/VS Code 运行中/);
-    assert.equal(started.result.status.bridgeConnected, true);
-    currentPid = started.result.status.bridgePid;
-  });
-  await pass('DisableTraeKeepsVSCodeBridge', async () => {
-    success(await invoke('Disable', [...dualArgs, '--editor', 'trae']));
-    assert.equal(await fs.readFile(settings, 'utf8'), initialSettings);
-    assert.equal(JSON.parse(await fs.readFile(vscodeSettings, 'utf8'))['chatgpt.cliExecutable'],proxy);
-    assert(alive(currentPid));
-    assert.equal((await invoke('Status', dualArgs)).result.status.paused,false);
-  });
-  await pass('DualEditorStopStaysPaused', async () => {
-    success(await invoke('Stop',dualArgs));
-    const restarted = await invoke('Restart',[...dualArgs,'--automatic','--proxy-pid',String(process.pid)]);
-    success(restarted);assert.equal(restarted.result.disposition,'suppressed');assert.equal(restarted.result.status.bridgeRunning,false);
-  });
-  await pass('VSCodeSettingsRestoredSeparately', async () => {
-    success(await invoke('Disable',[...dualArgs,'--editor','vscode']));
-    assert.deepEqual(JSON.parse(await fs.readFile(vscodeSettings,'utf8')),{'editor.fontSize':16});
-    assert.equal(await fs.readFile(settings,'utf8'),initialSettings);
   });
   await pass('ProductionIsolation', async () => {
     assert.deepEqual(await Promise.all(productionFiles.map(hash)), hashes);

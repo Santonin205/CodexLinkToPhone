@@ -23,7 +23,7 @@ Document Inspect(std::string_view text) {
         }
         if (text.substr(i, 2) == "/*") {
             const auto end = text.find("*/", i + 2);
-            if (end == text.npos) throw std::runtime_error("Trae settings 注释未闭合");
+            if (end == text.npos) throw std::runtime_error("VSCode settings 注释未闭合");
             i = end + 2; continue;
         }
         const auto start = i++;
@@ -33,7 +33,7 @@ Document Inspect(std::string_view text) {
                 if (text[i] == '\\') { i += 2; continue; }
                 if (text[i++] == '"') { closed = true; break; }
             }
-            if (!closed) throw std::runtime_error("Trae settings 字符串未闭合");
+            if (!closed) throw std::runtime_error("VSCode settings 字符串未闭合");
         } else if (std::string_view("{}[]:,").find(ch) == std::string_view::npos) {
             while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i])) &&
                 std::string_view("{}[]:,/").find(text[i]) == std::string_view::npos) ++i;
@@ -47,7 +47,7 @@ Document Inspect(std::string_view text) {
         canonical.append(text.substr(tokens[i].first, tokens[i].last - tokens[i].first));
         canonical += ' ';
     }
-    if (!Json::parse(canonical).is_object()) throw std::runtime_error("Trae settings 顶层必须为对象");
+    if (!Json::parse(canonical).is_object()) throw std::runtime_error("VSCode settings 顶层必须为对象");
     int depth = 0;
     for (size_t i = 0; i < tokens.size(); ++i) {
         const auto& token = tokens[i];
@@ -57,7 +57,7 @@ Document Inspect(std::string_view text) {
             if (depth == 0) document.closing = i;
         } else if (depth == 1 && token.kind == '"' && i + 2 < tokens.size() && tokens[i + 1].kind == ':') {
             if (Json::parse(text.substr(token.first, token.last - token.first)).get<std::string>() == "chatgpt.cliExecutable") {
-                if (document.property != SIZE_MAX) throw std::runtime_error("Trae settings 中存在重复的 chatgpt.cliExecutable");
+                if (document.property != SIZE_MAX) throw std::runtime_error("VSCode settings 中存在重复的 chatgpt.cliExecutable");
                 document.property = i;
                 document.value = i + 2;
                 if (tokens[i + 2].kind != '"') throw std::runtime_error("chatgpt.cliExecutable 必须为字符串");

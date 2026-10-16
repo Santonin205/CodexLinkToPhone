@@ -167,12 +167,16 @@ internal sealed partial class BridgeRuntime
     {
         string tid = thread.S("id"); if (tid == "" || Internal(thread) || SubAgent(thread)) return true; Remember(thread);
         string snapshot = Epoch + ":" + (++snapshotSequence); JsonNode? active = null; bool rolled = false, complete = true;
+        // A page can be newest-first, and an interrupted writer may leave an
+        // older turn marked inProgress. Only the latest turn can own runtime.
+        static long TurnStart(JsonNode t) => J.Epoch(t.G("startedAt")) is > 0 and var start ? start : J.UuidTime(t.S("id"));
+        var latest = thread.Arr("turns").OrderBy(TurnStart).LastOrDefault();
         foreach (var turn in thread.Arr("turns"))
         {
             string turnId = turn.S("id"); if (Messages.RolledBack.Contains((tid, turnId))) { rolled = true; continue; }
             bool running = turn.S("status") == "inProgress";
-            if (running && Messages.TurnCompleted(tid, turnId)) { skipRuntime = true; continue; }
-            if (running) active = turn;
+            if (running && Messages.TurnCompleted(tid, turnId)) { if (turnId == latest.S("id")) skipRuntime = true; continue; }
+            if (running && turnId == latest.S("id")) active = turn;
             long start = J.Epoch(turn.G("startedAt")), end = J.Epoch(turn.G("completedAt"));
             RememberTiming(tid, turnId, start, end);
             IReadOnlyList<JsonObject> sourceItems;
@@ -269,14 +273,16 @@ internal sealed partial class BridgeRuntime
     private async Task<JsonObject> StartThread(JsonObject options)
     {
         var defaults = DefaultSettings(); string cwd = options.S("cwd");
-        string targetInstance = options.S("proxyInstanceId");
-        if (targetInstance.Length == 0) targetInstance = Router.CreationTarget("");
-        if (cwd == "") cwd = Router.CreationWorkspace(targetInstance);
-        if (!Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) throw new BridgeException("请先在编辑器中打开项目目录", "workspace_unavailable", false, false);
+        if (cwd == "")
+        {
+            var stored = Persistence.Read(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Code/User/globalStorage/storage.json"));
+            string folder = Uri.UnescapeDataString(stored.G("windowsState").G("lastActiveWindow").S("folder")); if (Uri.TryCreate(folder, UriKind.Absolute, out var uri) && uri.IsFile) cwd = uri.LocalPath;
+        }
+        if (cwd == "") throw new BridgeException("无法确定 VSCode 当前工作区", "workspace_unavailable", false, false);
         var p = J.O(("cwd", Path.GetFullPath(cwd)), ("approvalPolicy", "never"), ("sandbox", options.S("sandbox", Config.Sandbox)), ("ephemeral", false));
         string model = options.S("model", defaults.S("model")), effort = options.S("effort", defaults.S("effort"));
         if (model != "") p["model"] = model; if (effort != "") p["config"] = J.O(("model_reasoning_effort", effort));
-        var response = await Router.Request("thread/start", p, select: true, instance: targetInstance);
+        var response = await Router.Request("thread/start", p, select: true, instance: options.S("proxyInstanceId"));
         var thread = response.G("thread").Obj(); if (thread.S("id") == "") throw new BridgeException("新会话创建回执不完整", "thread_create_failed", true);
         string id = thread.S("id"); Router.Ready.Add(id); localCreation[id] = J.Now; Remember(thread); ApplySettings(response, id); return thread;
     }

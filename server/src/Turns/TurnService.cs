@@ -53,10 +53,13 @@ internal sealed partial class BridgeRuntime
     private void UpdateDiff(string tid, string turn, string diff, bool? running = null, JsonObject? context = null)
     {
         var changes = DiffData.Parse(diff); if (turn == "" || changes.Count == 0) return;
-        var r = Runtime(tid); bool active = running ?? (r.Busy && r.Turn == turn); string id = tid + ":" + turn + ":turn-diff-live";
-        var meta = J.Merge(context, J.O(("changes", changes), ("state", active ? "in_progress" : "completed"), ("display", "above_composer"), ("source", "turnDiff"), ("threadId", tid), ("turnId", turn), ("turnStartedAt", r.Started > 0 ? r.Started : null)));
+        // A diff belongs to its explicit turn. A different selected/runtime
+        // turn is not evidence that this turn has finished.
+        var r = Runtime(tid); bool active = !Messages.TurnCompleted(tid, turn) && running != false; string id = tid + ":" + turn + ":turn-diff-live";
+        long started = r.Turn == turn ? r.Started : J.UuidTime(turn);
+        var meta = J.Merge(context, J.O(("changes", changes), ("state", active ? "in_progress" : "completed"), ("display", "above_composer"), ("source", "turnDiff"), ("threadId", tid), ("turnId", turn), ("turnStartedAt", started > 0 ? started : null)));
         Messages.Upsert(J.O(("id", id), ("role", "assistant"), ("kind", "turn_diff"), ("streaming", active), ("text", changes.Count + " 个文件" + (active ? "正在更改" : "已更改")), ("unifiedDiff", diff), ("meta", meta), ("createdAt", Messages.GetSource(tid, turn, id)?.N("createdAt") ?? J.Now)));
-        if (!active) CompleteDiff(tid, turn, r.Started, J.Now);
+        if (!active) CompleteDiff(tid, turn, started, J.Now);
     }
     private void RestoreLiveDiff(string tid, string turn, long started)
     {

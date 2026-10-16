@@ -34,3 +34,15 @@ test('display transformations preserve quoted code and original message', () => 
   assert.deepEqual(message, before);
   assert.equal(view.displayFilePath('\\\\host\\share\\a.js'), '//host/share/a.js');
 });
+
+
+test('phone user messages retain only the request after IDE metadata', () => {
+  for (const marker of ['## My request for Codex:', '## My request:']) {
+    const text = '# Context from my IDE setup:\n\n## Active file: source.js\n\n## Open tabs:\n- source.js\n\n' + marker + '\nKeep this request\n\nCode stays here';
+    const message = { role: 'user', text, meta: {} };
+    assert.equal(view.displayTextForMessage(message), 'Keep this request\n\nCode stays here');
+    assert.equal(message.text, text);
+    assert.equal(view.cleanDisplayText(text, { stripIdeContext: true }), view.displayTextForMessage(message));
+  }
+  assert.equal(view.displayTextForMessage({ role: 'user', text: 'Normal request', meta: {} }), 'Normal request');
+});

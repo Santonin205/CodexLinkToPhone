@@ -45,7 +45,7 @@ try {
   readline.createInterface({ input: proxy.stdout, crlfDelay: Infinity }).on("line", (line) => {
     try { parentLines.push(JSON.parse(line)); } catch {}
   });
-  proxy.stdin.write(`${JSON.stringify({ id: "1", method: "initialize", params: { clientInfo: { name: "Trae CN", title: "Codex Extension", version: "26.901.22334" }, capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true, requestAttestation: false } } })}\n`);
+  proxy.stdin.write(`${JSON.stringify({ id: "1", method: "initialize", params: { clientInfo: { name: "Visual Studio Code", title: "Codex Extension", version: "26.901.22334" }, capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true, requestAttestation: false } } })}\n`);
   await waitFor(async () => {
     const state = readProxyInstances(proxyStateFile)[0] || {};
     return state.mode === "stdio-tee" && state.upstreamConnected && state.initialized && state.controlUrl ? state : null;
@@ -70,10 +70,16 @@ try {
   await context.addInitScript(receiverSource => {
     const createReceiver = new Function(`return (${receiverSource})`)();
     window.__wsReceived = [];
+    window.__messageIds = {};
     const origAddEventListener = WebSocket.prototype.addEventListener;
     WebSocket.prototype.addEventListener = function (type, listener, options) {
       if (type === "message") {
-        const receiver = createReceiver({ send: () => {}, receive: payload => window.__wsReceived.push(JSON.stringify(payload)) });
+        const receiver = createReceiver({ send: () => {}, receive: payload => {
+          window.__wsReceived.push(JSON.stringify(payload));
+          for (const message of [...(payload.state?.messages || []), ...(payload.patch?.messages?.items || []), ...(payload.message ? [payload.message] : [])]) {
+            if (message.meta?.sourceItemId) window.__messageIds[message.meta.sourceItemId] = message.id;
+          }
+        } });
         const wrapped = (event) => {
           receiver.accept(JSON.parse(event.data));
           return listener.call(this, event);
@@ -90,7 +96,9 @@ try {
   });
   await page.goto(`http://127.0.0.1:${port}/?token=${token}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => !document.body.classList.contains("codexDisconnected") && document.querySelectorAll(".threadItem").length > 0, null, { timeout: 15000 });
-  await page.waitForFunction(() => document.querySelector('#messages .message[data-message-id="assistant-live-a"] .bubble')?.textContent?.length > 0, null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('#messages .message[data-message-id="' + window.__messageIds["assistant-live-a"] + '"] .bubble')?.textContent?.length > 0, null, { timeout: 5000 });
+
+  const liveMessageId = await page.evaluate(() => window.__messageIds["assistant-live-a"]);
 
   slowPhone = new NodeWebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}&streamProtocol=1`);
   const slowReceiver = createPhoneReceiver({
@@ -110,14 +118,14 @@ try {
 
   await page.evaluate(() => {
     window.__lenLog = [];
-    const readLen = () => document.querySelector('#messages .message[data-message-id="assistant-live-a"] .bubble')?.textContent?.length || 0;
+    const readLen = () => document.querySelector('#messages .message[data-message-id="' + window.__messageIds["assistant-live-a"] + '"] .bubble')?.textContent?.length || 0;
     const target = document.querySelector("#messages");
     const obs = new MutationObserver(() => {
       window.__lenLog.push({ t: Date.now(), len: readLen() });
     });
     obs.observe(target, { childList: true, subtree: true, characterData: true });
   });
-  const initialLen = await page.evaluate(() => document.querySelector('#messages .message[data-message-id="assistant-live-a"] .bubble')?.textContent?.length || 0);
+  const initialLen = await page.evaluate(() => document.querySelector('#messages .message[data-message-id="' + window.__messageIds["assistant-live-a"] + '"] .bubble')?.textContent?.length || 0);
   await page.evaluate(() => { window.__wsReceived = []; });
 
   const tickCount = 30;
@@ -126,24 +134,24 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   await new Promise((resolve) => setTimeout(resolve, 1200));
-  const slowFirstFrames = slowPhonePayloads.filter((payload) => payload.type === "stream:append" && payload.messageId === "assistant-live-a");
+  const slowFirstFrames = slowPhonePayloads.filter((payload) => payload.type === "stream:append" && payload.messageId === liveMessageId);
   assert.equal(slowFirstFrames.length, 1, "慢客户端 ACK 前最多只能收到一个流式帧");
   const slowFirstFrame = slowFirstFrames[0];
   holdSlowAck = false;
   for (const ack of heldAcks.splice(0)) slowPhone.send(JSON.stringify(ack));
-  await waitFor(() => slowPhonePayloads.filter((payload) => payload.type === "stream:append" && payload.messageId === "assistant-live-a").length >= 2, 5000, "slow phone coalesced frame");
-  const slowSecondFrame = slowPhonePayloads.filter((payload) => payload.type === "stream:append" && payload.messageId === "assistant-live-a")[1];
+  await waitFor(() => slowPhonePayloads.filter((payload) => payload.type === "stream:append" && payload.messageId === liveMessageId).length >= 2, 5000, "slow phone coalesced frame");
+  const slowSecondFrame = slowPhonePayloads.filter((payload) => payload.type === "stream:append" && payload.messageId === liveMessageId)[1];
   assert.equal(slowSecondFrame.offset, slowFirstFrame.offset + String(slowFirstFrame.delta || "").length, "慢客户端合并帧 offset 必须连续");
   assert(String(slowSecondFrame.delta || "").includes("实时吐字第 30 段"), "ACK 后下一帧必须合并所有积压新字符");
-  const wsStats = await page.evaluate(() => {
+  const wsStats = await page.evaluate((liveMessageId) => {
     const all = window.__wsReceived || [];
     const payloads = all.map((data) => {
       try { return JSON.parse(data); } catch { return null; }
     }).filter(Boolean);
     const patches = payloads.filter((payload) => payload.type === "state:patch");
     const liveMessageItems = patches.flatMap((payload) => payload.patch?.messages?.items || [])
-      .filter((message) => message.id === "assistant-live-a");
-    const streamFrames = payloads.filter((payload) => payload.type === "stream:append" && payload.messageId === "assistant-live-a");
+      .filter((message) => message.id === liveMessageId);
+    const streamFrames = payloads.filter((payload) => payload.type === "stream:append" && payload.messageId === liveMessageId);
     return {
       total: all.length,
       patches: patches.length,
@@ -151,9 +159,9 @@ try {
       streamFrames,
       streamBytes: streamFrames.reduce((total, payload) => total + new TextEncoder().encode(JSON.stringify(payload)).length, 0)
     };
-  });
+  }, liveMessageId);
   const serverState = await fetch(`http://127.0.0.1:${port}/api/status?full=1&token=${token}`).then((response) => response.json()).catch(() => null);
-  const liveMessage = serverState?.messages?.find((message) => message.id === "assistant-live-a");
+  const liveMessage = serverState?.messages?.find((message) => message.id === liveMessageId);
 
   const fakeLog = await readFakeLog();
   const notifyTimes = fakeLog
@@ -188,15 +196,16 @@ try {
   await page.evaluate(() => { window.__wsReceived = []; });
   await parentRequest("test/complete", {});
   await page.waitForFunction(() => {
-    const node = document.querySelector('#messages .message[data-message-id="assistant-final-a"]');
+    const node = document.querySelector('#messages .message[data-message-id="' + window.__messageIds["assistant-final-a"] + '"]');
     return node && !node.classList.contains("streaming") && Boolean(node.querySelector("pre code"));
   }, null, { timeout: 5000 });
-  const completionStats = await page.evaluate(() => {
+  const finalMessageId = await page.evaluate(() => window.__messageIds["assistant-final-a"]);
+  const completionStats = await page.evaluate((finalMessageId) => {
     const payloads = (window.__wsReceived || []).map((data) => {
       try { return JSON.parse(data); } catch { return null; }
     }).filter(Boolean);
     const completions = payloads.filter((payload) => payload.type === "stream:complete");
-    const finalNode = document.querySelector('#messages .message[data-message-id="assistant-final-a"]');
+    const finalNode = document.querySelector('#messages .message[data-message-id="' + window.__messageIds["assistant-final-a"] + '"]');
     return {
       completions,
       finalText: finalNode?.querySelector(".bubble")?.textContent || "",
@@ -208,11 +217,11 @@ try {
             ? payload.patch?.messages?.items || []
             : []
       ))
-        .filter((message) => message.id === "assistant-final-a" && String(message.text || "").length > 0)
+        .filter((message) => message.id === finalMessageId && String(message.text || "").length > 0)
         .length
     };
-  });
-  const finalCompletion = completionStats.completions.find((payload) => payload.messageId === "assistant-final-a");
+  }, finalMessageId);
+  const finalCompletion = completionStats.completions.find((payload) => payload.messageId === finalMessageId);
   assert(finalCompletion || completionStats.duplicateFinalStateItems === 1, "最终助手消息必须完整送达: " + JSON.stringify(completionStats));
   assert.equal(finalCompletion?.message?.text, undefined, "完成帧不能重复携带最终正文");
   assert(completionStats.duplicateFinalStateItems <= 1, "最终正文不能在 state:patch 中重复传输");

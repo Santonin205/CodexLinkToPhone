@@ -6,6 +6,73 @@ internal sealed partial class BridgeRuntime
 {
     internal static void RegisterTurnTests()
     {
+        T.Add("thread-runtime/history-order-does-not-select-abandoned-turn", f => {
+            var b = f.Bridge;
+            JsonObject Turn(string id, long start) => J.O(("id", id), ("status", "inProgress"), ("startedAt", start), ("items", new JsonArray()));
+            foreach (bool descending in new[] { true, false })
+            {
+                var old = Turn("old", 1800000000); var current = Turn("current", 1800001000);
+                var turns = descending ? new JsonArray(current, old) : new JsonArray(old, current);
+                b.Hydrate(J.O(("id", "a"), ("status", J.O(("type", "active"))), ("turns", turns)), runtimeRevision: b.Runtime("a").Revision);
+                T.Equal(b.Runtime("a").Turn, "current");
+                T.Equal(b.Runtime("a").Started, 1800001000000L);
+            }
+        });
+        T.Add("turn-diff/event-before-current-identity-is-not-completion", f => {
+            var b = f.Bridge; b.StartTurn("a", "old", 1800000000000);
+            b.UpdateDiff("a", "current", TestDiff);
+            T.Is(T.Stored(b.Messages, "a:current:turn-diff") is null);
+            var live = T.Stored(b.Messages, "a:current:turn-diff-live");
+            T.Is(live is not null && live.B("streaming"));
+            b.RestoreLiveDiff("a", "current", 1800001000000);
+            T.Equal(b.Messages.ForThread("a").Count(m => MessageOrder.Turn(m) == "current" && m.S("kind") == "turn_diff"), 1);
+            b.FinishTurn("a", "current", 1800001000000, 1800001001000, false);
+            T.Is(T.Stored(b.Messages, "a:current:turn-diff-live") is null);
+            T.Equal(T.Stored(b.Messages, "a:current:turn-diff").S("unifiedDiff"), TestDiff);
+        });
+        T.Add("thread-runtime/completed-head-does-not-revive-old-running-turn", f => {
+            var b = f.Bridge; b.StartTurn("a", "old", 1800000000000);
+            var turns = new JsonArray(
+                J.O(("id", "current"), ("status", "completed"), ("startedAt", 1800001000), ("completedAt", 1800001001), ("items", new JsonArray())),
+                J.O(("id", "old"), ("status", "inProgress"), ("startedAt", 1800000000), ("items", new JsonArray())));
+            b.Hydrate(J.O(("id", "a"), ("status", J.O(("type", "idle"))), ("turns", turns)), runtimeRevision: b.Runtime("a").Revision);
+            T.Is(!b.Runtime("a").Busy); T.Equal(b.Runtime("a").Turn, "");
+        });
+        T.Add("thread-runtime/stale-terminal-history-does-not-block-current-turn", f => {
+            var b = f.Bridge; b.Messages.CompleteTurn("a", "old");
+            var turns = new JsonArray(
+                J.O(("id", "current"), ("status", "inProgress"), ("startedAt", 1800001000), ("items", new JsonArray())),
+                J.O(("id", "old"), ("status", "inProgress"), ("startedAt", 1800000000), ("items", new JsonArray())));
+            b.Hydrate(J.O(("id", "a"), ("turns", turns)), runtimeRevision: b.Runtime("a").Revision);
+            T.Equal(b.Runtime("a").Turn, "current");
+            T.Is(b.Runtime("a").Busy); T.Is(b.Messages.TurnCompleted("a", "old"));
+        });
+        T.Add("thread-runtime/latest-running-turn-outweighs-stale-thread-summary", f => {
+            var b = f.Bridge;
+            b.Hydrate(J.O(("id", "a"), ("status", J.O(("type", "idle"))), ("turns", new JsonArray(
+                J.O(("id", "current"), ("status", "inProgress"), ("startedAt", 1800001000), ("items", new JsonArray()))))), runtimeRevision: 0);
+            T.Is(b.Runtime("a").Busy); T.Equal(b.Runtime("a").Turn, "current");
+        });
+        T.Add("turn-diff/net-diff-survives-history-before-and-after-completion", f => {
+            var b = f.Bridge; b.StartTurn("a", "old", 1800000000000);
+            string net = "diff --git a/probe.cpp b/probe.cpp\n--- /dev/null\n+++ b/probe.cpp\n@@ -0,0 +1,2 @@\n+first\n+last\n";
+            var files = new JsonArray(
+                J.O(("id", "add"), ("type", "fileChange"), ("status", "completed"), ("changes", new JsonArray(J.O(("path", "probe.cpp"), ("added", 2), ("deleted", 0))))),
+                J.O(("id", "edit"), ("type", "fileChange"), ("status", "completed"), ("changes", new JsonArray(J.O(("path", "probe.cpp"), ("added", 1), ("deleted", 1))))));
+            var turn = J.O(("id", "current"), ("status", "inProgress"), ("startedAt", 1800001000), ("items", files));
+            var snapshot = J.O(("id", "a"), ("turns", new JsonArray(turn)));
+            b.UpdateDiff("a", "current", net); b.Hydrate(snapshot);
+            var summaries = b.Messages.ForThread("a").Where(m => m.S("kind") == "turn_diff").ToArray();
+            T.Equal(summaries.Length, 1); T.Equal(summaries[0].G("meta").S("display"), "above_composer");
+            T.Equal(summaries[0].G("meta").Arr("changes").Single().N("added"), 2L);
+            var completed = snapshot.Arr("turns").Single();
+            completed["status"] = "completed"; completed["completedAt"] = 1800001001; b.Hydrate(snapshot);
+            summaries = b.Messages.ForThread("a").Where(m => m.S("kind") == "turn_diff").ToArray();
+            T.Equal(summaries.Length, 1); T.Equal(summaries[0].G("meta").S("display"), "completed_card");
+            b.UpdateDiff("a", "current", net);
+            T.Equal(b.Messages.ForThread("a").Count(m => m.S("kind") == "turn_diff"), 1);
+            T.Equal(T.Stored(b.Messages, "a:current:turn-diff").G("meta").Arr("changes").Single().N("deleted"), 0L);
+        });
         T.Add("thread-runtime/unknown-read-and-detached-snapshots", f => {
             var b = f.Bridge; var (phone, _) = f.Phone("unknown"); b.State(phone); b.State(); T.Equal(b.runtimes.Count, 0);
             b.StartTurn("a", "one", 1800000000000); phone.ThreadId = "a"; var saved = b.State(phone);

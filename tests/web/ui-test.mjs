@@ -1389,7 +1389,7 @@ async function startProxy() {
     id: "1",
     method: "initialize",
     params: {
-      clientInfo: { name: "Trae CN", title: "Codex Extension", version: "26.901.22334" },
+      clientInfo: { name: "Visual Studio Code", title: "Codex Extension", version: "26.901.22334" },
       capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true, requestAttestation: false }
     }
   })}\n`);

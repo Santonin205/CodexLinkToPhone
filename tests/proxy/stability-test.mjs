@@ -26,16 +26,16 @@ assert.equal(normal.initializationGate, true, "初始化完成前控制请求必
 assert.equal(normal.initialized, true, "代理必须跟踪 initialize 完成状态");
 assert.equal(normal.codexCliVersion, "0.153.4", "代理必须记录当前 codex-cli 版本");
 assert.equal(normal.autoStartRequested, true, "initialize 成功后必须通过统一管理器自动启动手机桥");
-assert.equal(normal.parentReadCurrentProtocol, true, "Trae thread/read 必须收到当前版完整 Thread");
+assert.equal(normal.parentReadCurrentProtocol, true, "VSCode thread/read 必须收到当前版完整 Thread");
 assert.equal(normal.controlReadCurrentProtocol, true, "手机 thread/read 必须收到当前版完整 Thread");
 assert.equal(normal.subagentEventsIgnored, true, "子代理线程事件不能切换手机 current/busy");
 assert.equal(busy.argsPreserved, true, "忙碌场景也必须原样传递前置参数");
 assert.equal(busy.objectStatusActiveTracked, true, "新版 active 对象状态必须设置 busy");
 assert.equal(busy.objectStatusIdleTracked, true, "新版 idle 对象状态必须清除 busy");
 assert.equal(busy.steerCurrentProtocol, true, "忙碌时 turn/steer 必须返回当前版 turnId");
-assert.equal(busy.steerUserStartedOnce, true, "steer 用户消息必须向 Trae 补发一次 item/started(userMessage)");
-assert.equal(busy.steerUserCompletedOnce, true, "steer 用户消息必须向 Trae 补发一次 item/completed(userMessage)");
-assert.equal(busy.steerDisplayStartedOnce, true, "steer 用户消息必须先向 Trae 补发一次可见 steeringUserMessage");
+assert.equal(busy.steerUserStartedOnce, true, "steer 用户消息必须向 VSCode 补发一次 item/started(userMessage)");
+assert.equal(busy.steerUserCompletedOnce, true, "steer 用户消息必须向 VSCode 补发一次 item/completed(userMessage)");
+assert.equal(busy.steerDisplayStartedOnce, true, "steer 用户消息必须先向 VSCode 补发一次可见 steeringUserMessage");
 assert.equal(busy.steerDisplayBeforeCanonical, true, "可见 steeringUserMessage 必须先于 canonical userMessage");
 assert.equal(busy.steerDisplayItemShape.status, "pending", "可见 steeringUserMessage 必须先是 pending 状态");
 assert.equal(busy.steerDisplayItemShape.hasInputArray, true, "可见 steeringUserMessage 必须带 input 数组");
@@ -97,7 +97,7 @@ async function runScenario(fakeBusy, expectAutoStart) {
       method: "initialize",
       params: {
         clientInfo: {
-          name: "Trae CN",
+          name: "Visual Studio Code",
           title: "Codex Extension",
           version: "26.901.22334"
         },
@@ -119,7 +119,7 @@ async function runScenario(fakeBusy, expectAutoStart) {
     }
     const control = await openControl(state);
 
-    proxy.stdin.write(`${JSON.stringify({ id: 1, method: "thread/read", params: { threadId: "from-trae" } })}\n`);
+    proxy.stdin.write(`${JSON.stringify({ id: 1, method: "thread/read", params: { threadId: "from-vscode" } })}\n`);
     const parentResponse = await waitFor(() => parentLines.find((line) => line.id === 1));
     const controlRead = await controlRequest(control, 2, "thread/read", { threadId: "from-phone" });
     const parentSawControlResponse = parentLines.some((line) => line.id === -1 || line.id === 2);
@@ -193,7 +193,7 @@ async function runScenario(fakeBusy, expectAutoStart) {
       const idleState = await waitForState((value) => value.initialized === true && value.busy === false && value.currentThreadId === "fake-thread");
       objectStatusIdleTracked = idleState.busy === false;
     }
-    const expectedRootThreadId = fakeBusy ? "fake-thread" : "from-trae";
+    const expectedRootThreadId = fakeBusy ? "fake-thread" : "from-vscode";
     const beforeSubagent = await waitForState((value) => value.currentThreadId === expectedRootThreadId);
     proxy.stdin.write(`${JSON.stringify({ id: 91, method: "test/subagent-events", params: {} })}\n`);
     await waitFor(() => parentLines.find((line) => line.id === 91));
@@ -208,10 +208,10 @@ async function runScenario(fakeBusy, expectAutoStart) {
       initialized: Boolean(initializeResponse.result) && initializedState.initialized,
       codexCliVersion: initializedState.codexCliVersion,
       autoStartRequested,
-      parentReadCurrentProtocol: isCurrentThread(parentResponse.result?.thread, "from-trae"),
+      parentReadCurrentProtocol: isCurrentThread(parentResponse.result?.thread, "from-vscode"),
       controlReadCurrentProtocol: fakeBusy ? null : isCurrentThread(controlRead.result?.thread, "from-phone"),
       controlReadBlocked: blockedRead,
-      controlResponseHiddenFromTrae: !parentSawControlResponse,
+      controlResponseHiddenFromVSCode: !parentSawControlResponse,
       lateHistoryReplayed: lateHistory.events.length > 0,
       lateHistoryHasBusyNotification: fakeBusy ? lateHistory.events.some((event) => event.type === "notification" && event.notification?.method === "thread/status/changed" && event.notification?.params?.status?.type === "active") : null,
       lateHistoryHasParentReadResponse: lateHistory.events.some((event) => event.type === "stdio-response" && event.method === "thread/read"),

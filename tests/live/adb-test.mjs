@@ -90,9 +90,9 @@ try {
       state.currentThreadId === "thread-a" &&
       state.busy === false &&
       state.turnTimings.some((timing) => timing.threadId === "thread-a" && timing.turnId === "turn-a") &&
-      state.messages.some((message) => message.id === "file-a" && message.kind === "file") &&
+      state.messages.some((message) => message.meta?.sourceItemId === "file-a" && message.kind === "file") &&
       state.messages.some(isCompletedTurnDiffCard) &&
-      state.messages.some((message) => message.id === "assistant-final-a")
+      state.messages.some((message) => message.meta?.sourceItemId === "assistant-final-a")
     );
     await waitForUiText((text) =>
       /已处理\s+\d+[秒s]/.test(text) && text.includes("复杂场景已完成") &&
@@ -151,7 +151,7 @@ async function startProxy() {
     method: "initialize",
     params: {
       clientInfo: {
-        name: "Trae CN",
+        name: "Visual Studio Code",
         title: "Codex Extension",
         version: "26.901.22334"
       },
