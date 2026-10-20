@@ -689,8 +689,12 @@ elements.threadSearchInput.addEventListener("input", () => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  if (elements.imageViewer.classList.contains("open")) {
+    event.preventDefault();
     attachments.closeViewer();
+  } else if (isMobileView() && elements.sidebar.classList.contains("open")) {
+    event.preventDefault();
     closeSidebar();
   }
 });
