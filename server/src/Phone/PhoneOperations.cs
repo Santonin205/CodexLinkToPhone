@@ -22,7 +22,7 @@ internal sealed partial class BridgeRuntime
                 case "state:request": client.SendState(true); return;
                 case "message:send:result:query":
                     foreach (string id in message.Arr("requestIds").Select(x => x.Text()).Append(requestId).Where(x => x != "").Distinct())
-                        if (requests.TryGetValue(id, out var request) && request.S("status") == "accepted" && request.N("expiresAt") > J.Now) await client.SendResult(J.Merge(J.O(("type", "message:send:result"), ("operation", "message:send"), ("requestId", id)), request.G("result")));
+                        await client.SendResult(J.Merge(J.O(("type", "message:send:result"), ("operation", "message:send"), ("requestId", id)), await QuerySubmission(id)));
                     return;
                 case "messages:more":
                     if (message.S("threadId") != "" && message.S("threadId") != tid) { await client.SendResult(Result(Failure("stale_thread", "会话已切换"))); return; }
@@ -44,10 +44,11 @@ internal sealed partial class BridgeRuntime
                     client.PendingOptions = null; client.Creating = null; client.OpenSequence++; long opening = client.OpenSequence;
                     Unread.Remove(open); PersistUnread(); Select(client, open, true); SetCurrent(open); Broadcast(true);
                     EventLoop.Observe(OpenThread(client, open, opening, requestId));
-                    await client.SendResult(Result(J.O(("ok", true), ("threadId", open)))); return;
+                    return;
                 case "thread:read": Unread.Remove(message.S("threadId", tid)); PersistUnread(); Broadcast(); return;
                 case "threads:mark-all-read": Unread.Clear(); PersistUnread(); await client.SendResult(Result(J.O(("ok", true)))); Broadcast(); return;
                 case "thread:compact":
+                    if (Stale()) throw new BridgeException("会话已切换", "stale_thread_revision");
                     if (tid == "") throw new BridgeException("当前没有可压缩的会话");
                     await Enqueue(lane, async () => { await Router.Request("thread/compact/start", J.O(("threadId", tid)), 120000); return new(); }); TokenUsage.Remove(tid); await client.SendResult(Result(J.O(("ok", true), ("threadId", tid)))); Broadcast(); return;
                 case "thread:rename":
@@ -60,23 +61,82 @@ internal sealed partial class BridgeRuntime
                 case "message:edit":
                     bool edit = operation == "message:edit"; if (requestId == "") { requestId = J.Id(); message["requestId"] = requestId; }
                     var options = client.PendingOptions?.Obj() ?? new JsonObject();
-                    var response = await Enqueue(lane, async () =>
+                    var response = await Journal(message, tid, edit, request => Enqueue(lane, async () =>
                     {
-                        if (message.S("threadId") != tid || edit && tid == "") return Failure("stale_thread", "会话已切换，请在当前会话重新发送");
-                        if (message.G("threadRevision") is null || message.N("threadRevision", -1) != revision) return Failure("stale_thread_revision", "会话状态已更新，请重新发送");
+                        if (message.S("threadId") != tid || edit && tid == "") throw new BridgeException("会话已切换，请在当前会话重新发送", "stale_thread");
+                        if (message.G("threadRevision") is null || message.N("threadRevision", -1) != revision) throw new BridgeException("会话状态已更新，请重新发送", "stale_thread_revision");
                         string targetThread = tid;
                         if (targetThread == "" && client.Creating is not null)
                         {
                             var created = await client.Creating; targetThread = created.S("id");
-                            if (client.Revision != revision && client.ThreadId != targetThread) return Failure("stale_thread", "会话已切换，请在当前会话重新发送");
+                            if (client.Revision != revision && client.ThreadId != targetThread) throw new BridgeException("会话已切换，请在当前会话重新发送", "stale_thread");
                         }
-                        return await Journal(message, targetThread, edit, request => edit ? Edit(message, targetThread, client, request, revision) : Submit(message, targetThread, client, request, options, revision));
-                    });
+                        return await (edit ? Edit(message, targetThread, client, request, revision) : Submit(message, targetThread, client, request, options, revision));
+                    }));
                     await client.SendResult(Result(response)); return;
                 case "turn:interrupt":
-                    var runtime = Runtime(tid); string turn = runtime.Turn; if (tid == "" || turn == "") throw new BridgeException("缺少正在运行的 turnId，无法停止");
-                    await client.SendResult(Result(J.O(("ok", true), ("threadId", tid)))); runtime.Busy = false; runtime.Revision++; Broadcast();
-                    EventLoop.Observe(Interrupt(tid, turn, lane)); return;
+                    string interruptThread = tid, interruptExpectedTurn = message.S("expectedTurnId"); bool submissionBound = false;
+                    string submissionId = message.S("submissionRequestId");
+                    if (requests.TryGetValue(submissionId, out var submitting) && submitting.S("status") is "new" or "pending" or "accepted" or "cancelled" or "uncertain")
+                    {
+                        submissionBound = true;
+                        // 取消意图先于创建回执登记，尚未开始的提交不得再启动模型。
+                        submitting["stopRequested"] = true;
+                        interruptThread = submitting.S("threadId");
+                        PersistOperations();
+                        if (submitting.S("status") == "uncertain")
+                        {
+                            var resolved = await QuerySubmission(submissionId);
+                            if (!resolved.B("ok")) throw new BridgeException(resolved.S("message", "发送结果尚未确认，停止意图已保留"), resolved.S("code", "submission_unresolved"), true, true);
+                            submitting = requests.GetValueOrDefault(submissionId) ?? submitting;
+                        }
+                        submitting = requests.GetValueOrDefault(submissionId) ?? submitting;
+                        if (submitting.S("status") == "accepted")
+                        {
+                            string acceptedTurn = submitting.G("result").S("turnId");
+                            if (interruptExpectedTurn != "" && interruptExpectedTurn != acceptedTurn)
+                                throw new BridgeException("当前轮次已变化，停止请求未应用", "stale_turn");
+                            if (acceptedTurn == "") throw new BridgeException("提交回执缺少目标轮次，停止意图仍保留", "submission_identity_incomplete", true, true);
+                            interruptExpectedTurn = acceptedTurn;
+                            await ApplyRequestedStop(submitting, submitting.G("result").Obj());
+                        }
+                        else if (submitting.S("status") == "pending")
+                        {
+                            if (submitting.S("submissionMethod") == "turn/steer")
+                            {
+                                string targetTurn = submitting.S("submissionTurnId");
+                                if (targetTurn == "") throw new BridgeException("提交轮次身份尚未确认，停止意图已保留", "submission_identity_unavailable", true, true);
+                                if (interruptExpectedTurn != "" && interruptExpectedTurn != targetTurn) throw new BridgeException("当前轮次已变化，停止请求未应用", "stale_turn");
+                                interruptExpectedTurn = targetTurn;
+                                await ApplyRequestedStop(submitting, J.O(("ok", true), ("threadId", interruptThread), ("turnId", targetTurn)));
+                            }
+                            else if (turnStarts.TryGetValue(interruptThread, out var starting))
+                            {
+                                var started = await starting;
+                                string targetTurn = started.G("turn").S("id");
+                                if (targetTurn == "") throw new BridgeException("提交回执缺少目标轮次，停止意图已保留", "submission_identity_incomplete", true, true);
+                                if (interruptExpectedTurn != "" && interruptExpectedTurn != targetTurn) throw new BridgeException("当前轮次已变化，停止请求未应用", "stale_turn");
+                                interruptExpectedTurn = targetTurn;
+                                await ApplyRequestedStop(submitting, J.O(("ok", true), ("threadId", interruptThread), ("turnId", targetTurn)));
+                            }
+                            else
+                            {
+                                submitting["stopApplied"] = true;
+                                PersistOperations();
+                            }
+                        }
+                        else if (submitting.S("status") is "new" or "cancelled")
+                        {
+                            submitting["stopApplied"] = true;
+                            PersistOperations();
+                        }
+                        interruptThread = "";
+                    }
+                    else if (Stale()) throw new BridgeException("会话已切换", "stale_thread_revision");
+                    if (!submissionBound && interruptThread != "" && interruptExpectedTurn == "" && Runtime(interruptThread).Turn == "" && !turnStarts.ContainsKey(interruptThread))
+                        interruptExpectedTurn = await RefreshActiveTurn(interruptThread);
+                    await InterruptThread(interruptThread, interruptExpectedTurn);
+                    await client.SendResult(Result(J.O(("ok", true), ("threadId", J.Null(tid))))); return;
                 case "settings:update":
                     if (Stale()) throw new BridgeException("会话状态已更新，请重新选择设置", "stale_thread_revision");
                     string model = message.S("model").Trim(), effort = message.S("effort").Trim();
@@ -99,13 +159,44 @@ internal sealed partial class BridgeRuntime
     }
     private async Task OpenThread(PhoneSession client, string tid, long sequence, string requestId)
     {
-        try { await EnsureHydrated(tid); if (client.ThreadId == tid && client.OpenSequence == sequence) client.SendState(); }
+        try
+        {
+            await EnsureHydrated(tid);
+            if (client.ThreadId != tid || client.OpenSequence != sequence) return;
+            client.SendState();
+            await client.SendResult(J.O(("type", "thread:open:result"), ("operation", "thread:open"), ("requestId", requestId), ("ok", true), ("threadId", tid), ("threadRevision", client.Revision)));
+        }
         catch (Exception e) { if (client.Open && client.OpenSequence == sequence) await client.SendResult(J.Merge(Failure((e as BridgeException)?.Code ?? "open_failed", e.Message), J.O(("type", "thread:open:result"), ("operation", "thread:open"), ("requestId", requestId)))); }
     }
-    private async Task Interrupt(string tid, string turn, string lane)
+    private readonly Dictionary<(string ThreadId, string TurnId, Task<JsonNode>? Starting), Task> interruptions = [];
+    private readonly Dictionary<string, Task<JsonNode>> turnStarts = [];
+    private Task InterruptThread(string tid, string expectedTurn = "")
     {
-        try { await Enqueue(lane, async () => { await Router.Request("turn/interrupt", J.O(("threadId", tid), ("turnId", turn)), 15000); return new(); }); }
-        catch (Exception e) { Console.Error.WriteLine("停止会话失败：" + e.Message); }
-        finally { DiscardPlan(tid, turn); if (Runtime(tid).Turn == turn) FinishTurn(tid, turn); }
+        if (tid == "") return Task.CompletedTask;
+        string currentTurn = Runtime(tid).Turn;
+        Task<JsonNode>? starting = expectedTurn == "" && currentTurn == "" ? turnStarts.GetValueOrDefault(tid) : null;
+        if (expectedTurn == "" && currentTurn != "") expectedTurn = currentTurn;
+        if (expectedTurn == "" && starting is null) return Task.CompletedTask;
+        var key = (tid, expectedTurn, starting);
+        if (interruptions.TryGetValue(key, out var pending)) return pending;
+        var task = InterruptCore(tid, expectedTurn, starting, key); interruptions[key] = task; return task;
+    }
+    private async Task InterruptCore(string tid, string expectedTurn, Task<JsonNode>? starting, (string ThreadId, string TurnId, Task<JsonNode>? Starting) key)
+    {
+        await Task.Yield();
+        try
+        {
+            Ready();
+            if (expectedTurn == "" && starting is not null) expectedTurn = (await starting).G("turn").S("id");
+            if (expectedTurn == "") return;
+            if (Messages.TurnCompleted(tid, expectedTurn)) return;
+            try { await Router.Request("turn/interrupt", J.O(("threadId", tid), ("turnId", expectedTurn)), 15000); }
+            catch (BridgeException error) when (Messages.TurnCompleted(tid, expectedTurn) ||
+                error.Code == "-32001" && error.Message.StartsWith("turn not found:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!Messages.TurnCompleted(tid, expectedTurn)) FinishTurn(tid, expectedTurn, recover: false);
+            }
+        }
+        finally { interruptions.Remove(key); Broadcast(); }
     }
 }

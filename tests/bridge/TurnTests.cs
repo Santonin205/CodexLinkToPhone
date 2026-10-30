@@ -6,6 +6,63 @@ internal sealed partial class BridgeRuntime
 {
     internal static void RegisterTurnTests()
     {
+        T.Add("turn-state/desktop-revert-uncached-boundary-uses-native-retained-set", async f => {
+            var b = f.Bridge; var peer = f.Peer("one", "a");
+            b.Messages.Upsert(T.Message("old", turn: "cached-after-boundary"));
+            b.historyCursor["a"] = "obsolete";
+            var gate = new TaskCompletionSource<JsonNode>();
+            peer.Handler = m => m.S("method") == "thread/read" ? gate.Task : Task.FromResult<JsonNode>(J.O(("data", new JsonArray()), ("nextCursor", null)));
+            long generation = b.threadGenerations.GetValueOrDefault("a");
+            var first = b.ReconcileDesktopRevert("a", "uncached-boundary");
+            var duplicate = b.ReconcileDesktopRevert("a", "uncached-boundary");
+            T.Is(ReferenceEquals(first, duplicate)); T.Is(b.threadGenerations["a"] > generation); T.Is(!b.historyCursor.ContainsKey("a"));
+            await T.Until(() => peer.Calls.Count == 1);
+            b.StartTurn("a", "new-after-revert"); b.Messages.Upsert(T.Message("new", turn: "new-after-revert", stream: true));
+            gate.SetResult(J.O(("thread", J.O(("id", "a"), ("historyMode", "paginated"), ("turns", new JsonArray())))));
+            await first;
+            T.Is(b.Messages.GetSource("a", "cached-after-boundary", "old") is null);
+            T.Is(b.Messages.GetSource("a", "new-after-revert", "new") is not null);
+            T.Equal(b.Runtime("a").Turn, "new-after-revert"); T.Is(b.Runtime("a").Busy);
+            T.Equal(peer.Calls.Count, 2);
+        });
+        T.Add("turn-state/revert-invalidates-an-inflight-history-page", async f => {
+            var b = f.Bridge; var peer = f.Peer("one", "a"); var gate = new TaskCompletionSource<JsonNode>();
+            peer.Handler = _ => gate.Task; b.historyCursor["a"] = "old-page";
+            var loading = b.LoadHistory("a"); await T.Until(() => peer.Calls.Count == 1);
+            b.Revert("a", "unloaded", J.O(("id", "a"), ("turns", new JsonArray())));
+            gate.SetResult(J.O(("data", new JsonArray(J.O(("id", "later-old-turn"), ("status", "completed"),
+                ("items", new JsonArray(J.O(("id", "late-history"), ("type", "agentMessage"), ("text", "obsolete"))))))), ("nextCursor", null)));
+            await loading; T.Equal(b.Messages.ForThread("a").Count, 0); T.Is(!b.historyCursor.ContainsKey("a"));
+            b.ProxyEvent(peer.Connection, J.O(("type", "stdio-response"), ("method", "thread/read"),
+                ("requestStartedAt", b.historyRevertedAt["a"] - 1), ("result", History("old-stdio-history"))), false);
+            T.Equal(b.Messages.ForThread("a").Count, 0);
+        });
+        foreach (string method in new[] { "thread/revert", "thread/rollback" })
+        T.Add("turn-state/failed-" + method.Replace('/', '-') + "-preserves-history", f => {
+            var b = f.Bridge; var peer = f.Peer("one", "a");
+            b.Messages.Upsert(T.Message("kept", turn: "one"));
+            b.ProxyEvent(peer.Connection, J.O(("type", "stdio-response"), ("method", method),
+                ("requestParams", J.O(("threadId", "a"), ("beforeTurnId", "one"), ("numTurns", 1))),
+                ("error", J.O(("code", -32600), ("message", "unsupported history mode")))), false);
+            T.Equal(b.Messages.ForThread("a").Count, 1); T.Equal(b.Messages.RolledBack.Count, 0);
+            T.Is(ProxyConnection.IsWrite(method));
+        });
+        T.Add("turn-state/desktop-rollback-reconciles-retained-identities", f => {
+            var b = f.Bridge; var peer = f.Peer("one", "a");
+            b.Messages.Upsert(T.Message("kept", turn: "one"));
+            b.Messages.Upsert(T.Message("removed", turn: "two"));
+            b.Messages.Upsert(T.Message("other-thread", tid: "b", turn: "two"));
+            b.UpdateDiff("a", "two", TestDiff); b.RememberTiming("a", "two", 1800000000000, 1800000001000);
+            var thread = J.O(("id", "a"), ("status", J.O(("type", "idle"))), ("turns", new JsonArray(J.O(("id", "one"), ("status", "completed"), ("items", new JsonArray())))));
+            b.ProxyEvent(peer.Connection, J.O(("type", "stdio-response"), ("method", "thread/rollback"), ("result", J.O(("thread", thread)))), false);
+            T.Is(b.Messages.ForThread("a").All(m => MessageOrder.Turn(m) == "one"));
+            T.Is(b.Messages.RolledBack.Contains(("a", "two"))); T.Is(!b.Messages.RolledBack.Contains(("a", "")));
+            T.Is(!b.Runtime("a").Timings.ContainsKey("two")); T.Equal(b.Messages.ForThread("b").Count, 1);
+            thread["turns"] = new JsonArray();
+            b.ProxyEvent(peer.Connection, J.O(("type", "stdio-response"), ("method", "thread/rollback"), ("result", J.O(("thread", thread)))), false);
+            T.Equal(b.Messages.ForThread("a").Count, 0);
+            T.Is(b.Messages.Upsert(T.Message("late", turn: "two")) is null);
+        });
         T.Add("thread-runtime/history-order-does-not-select-abandoned-turn", f => {
             var b = f.Bridge;
             JsonObject Turn(string id, long start) => J.O(("id", id), ("status", "inProgress"), ("startedAt", start), ("items", new JsonArray()));
@@ -81,9 +138,33 @@ internal sealed partial class BridgeRuntime
             T.Equal(b.Runtime("a").Turn, "one"); T.Equal(b.Runtime("b").Turn, "two");
         });
         T.Add("thread-runtime/same-turn-and-first-acceptance-preserve-clock", f => {
-            var b = f.Bridge; b.StartTurn("a", "", 1800000000000); var r = b.Runtime("a"); r.ReplyStarted = 1800000000100;
-            b.StartTurn("a", "one", 1800000000900); T.Equal(r.Started, 1800000000000L); T.Equal(r.ReplyStarted, 1800000000100L);
-            b.StartTurn("a", "one", 1800000001900); T.Equal(r.Started, 1800000000000L); T.Equal(r.ReplyStarted, 1800000000100L);
+            var b = f.Bridge; b.StartTurn("a", "", 1800000000000); var r = b.Runtime("a");
+            T.Is(!r.Busy); T.Equal(r.Started, 0L);
+            b.StartTurn("a", "one", 1800000000900); r.ReplyStarted = 1800000001000;
+            b.StartTurn("a", "one", 1800000001900); T.Equal(r.Started, 1800000000900L); T.Equal(r.ReplyStarted, 1800000001000L);
+        });
+        T.Add("thread-runtime/thread-status-cannot-complete-active-turn", f => {
+            var b = f.Bridge; b.StartTurn("a", "one", 1800000000000);
+            foreach (string status in new[] { "idle", "systemError", "notLoaded", "unknown" })
+            {
+                b.HandleNotification("thread/status/changed", J.O(("threadId", "a"), ("status", J.O(("type", status)))));
+                T.Is(b.Runtime("a").Busy); T.Equal(b.Runtime("a").Turn, "one"); T.Is(!b.Messages.TurnCompleted("a", "one"));
+            }
+            b.FinishTurn("a", "", recover: false); T.Is(b.Runtime("a").Busy);
+            b.HandleNotification("turn/completed", J.O(("threadId", "a"), ("proxyEventReplay", true), ("turn", J.O(("id", "one")))));
+            T.Is(!b.Runtime("a").Busy); T.Is(b.Messages.TurnCompleted("a", "one"));
+        });
+        T.Add("thread-runtime/old-snapshot-cannot-complete-live-turn", f => {
+            var b = f.Bridge; b.StartTurn("a", "one", 1800000000000);
+            b.Hydrate(J.O(("id", "a"), ("turns", new JsonArray(J.O(("id", "one"), ("status", "completed"), ("items", new JsonArray()))))), runtimeRevision: 0);
+            T.Is(b.Runtime("a").Busy); T.Is(!b.Messages.TurnCompleted("a", "one"));
+        });
+        T.Add("thread-runtime/proxy-hello-summary-cannot-create-or-clear-turn", f => {
+            var b = f.Bridge; var peer = f.Peer("one", "a");
+            JsonObject Hello(bool busy) => J.O(("type", "hello"), ("state", J.O(("currentThreadId", "a"), ("busy", busy), ("activeTurnId", "foreign"))));
+            b.ProxyEvent(peer.Connection, Hello(true), false); T.Is(!b.Runtime("a").Busy); T.Equal(b.Runtime("a").Turn, "");
+            b.StartTurn("a", "correct"); b.ProxyEvent(peer.Connection, Hello(false), false);
+            T.Is(b.Runtime("a").Busy); T.Equal(b.Runtime("a").Turn, "correct");
         });
         T.Add("thread-runtime/completed-turn-rejects-late-start-and-unknown-delta", f => {
             var b = f.Bridge; b.StartTurn("a", "one", 1800000000000);

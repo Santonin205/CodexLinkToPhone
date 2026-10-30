@@ -11,6 +11,7 @@ internal sealed class DesktopPipe : IAsyncDisposable
     private readonly Task pump;
     public readonly List<JsonObject> Calls = [];
     public bool DropWrites;
+    public TaskCompletionSource? InitializationGate;
     public string Owner = "desktop-owner";
     public DesktopPipe()
     {
@@ -36,6 +37,7 @@ internal sealed class DesktopPipe : IAsyncDisposable
                         ("params", J.O(("hostId", "local"), ("conversationId", "a"), ("change", T.Obj("{\"type\":\"snapshot\",\"revision\":1,\"conversationState\":{\"id\":\"a\",\"turns\":[{\"turnId\":\"running\",\"status\":\"inProgress\",\"items\":[]}]}}")))))); continue;
                 }
                 if (m.S("type") != "request") continue;
+                if (m.S("method") == "initialize" && InitializationGate is not null) await InitializationGate.Task.WaitAsync(cancel.Token);
                 if (DropWrites && m.S("method").StartsWith("thread-follower-")) continue;
                 var result = m.S("method") == "initialize" ? J.O(("clientId", "phone")) : m.S("method") == "thread-owner-discovery" ? new JsonObject() : T.Obj("{\"result\":{\"turn\":{\"id\":\"accepted\"},\"turnId\":\"accepted\"}}");
                 await Send(J.O(("type", "response"), ("requestId", m.G("requestId")), ("resultType", "success"), ("handledByClientId", Owner), ("result", result)));
@@ -49,6 +51,18 @@ internal sealed partial class BridgeRuntime
 {
     internal static void RegisterDesktopTests()
     {
+        T.Add("desktop-ipc/concurrent-initialize-and-interrupt-without-history", async f => {
+            await using var server = new DesktopPipe { InitializationGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+            using var ipc = new DesktopIpc(f.Cancel.Token);
+            var owner = ipc.FindOwner("a");
+            await T.Until(() => server.Calls.Any(x => x.S("method") == "initialize"));
+            var interrupt = ipc.Request("turn/interrupt", J.O(("threadId", "a"), ("turnId", "running")), server.Owner);
+            server.InitializationGate.SetResult();
+            await Task.WhenAll(owner, interrupt);
+            T.Is(server.Calls.All(x => x.S("method") != "thread-stream-following-changed"));
+            T.Is(server.Calls.Where(x => x.S("method") != "initialize").All(x => x.S("sourceClientId") == "phone"));
+            T.Equal(server.Calls.Count(x => x.S("method") == "thread-follower-interrupt-turn"), 1);
+        });
         T.Add("desktop-ipc/owner-discovery-versioned-frames-and-real-timeout", async f => {
             await using var server = new DesktopPipe(); using var ipc = new DesktopIpc(f.Cancel.Token);
             T.Equal(await ipc.FindOwner("a"), "desktop-owner"); T.Equal(server.Calls.Single(x => x.S("method") == "thread-owner-discovery").N("version"), 1L);

@@ -22,6 +22,12 @@ export function createMessageEditor({
 }) {
   let current = null;
 
+  function setCurrent(next) {
+    if (current === next) return;
+    current = next;
+    onRenderChange();
+  }
+
   function latestEditableMessage() {
     const messages = getMessages();
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -63,13 +69,12 @@ export function createMessageEditor({
   function begin(message) {
     if (!canEdit(message)) return;
     const state = getState();
-    current = {
+    setCurrent({
       threadId: state?.currentThreadId || messageThreadId(message),
       turnId: messageTurnId(message),
       text: displayTextForMessage(message),
       annotations: message.meta?.responseAnnotations || []
-    };
-    onRenderChange();
+    });
     requestAnimationFrame(() => {
       const editor = messagesElement.querySelector(".inlineMessageEditor textarea");
       if (!editor) return;
@@ -144,8 +149,7 @@ export function createMessageEditor({
 
   function cancel() {
     if (!current || getPendingSubmission()?.payload?.type === "message:edit") return;
-    current = null;
-    onRenderChange();
+    clear();
   }
 
   function submit(text) {
@@ -181,16 +185,16 @@ export function createMessageEditor({
 
   function restoreSubmission(submission) {
     if (current || submission?.payload?.type !== "message:edit") return;
-    current = {
+    setCurrent({
       threadId: submission.threadId,
       turnId: String(submission.payload.turnId || ""),
       text: String(submission.textSnapshot || ""),
       annotations: decodeResponseAnnotations(submission.payload.text)?.annotations || []
-    };
+    });
   }
 
   function clear() {
-    current = null;
+    setCurrent(null);
   }
 
   return {

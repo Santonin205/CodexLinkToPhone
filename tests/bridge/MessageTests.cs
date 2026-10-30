@@ -16,7 +16,7 @@ internal sealed partial class BridgeRuntime
             var ids = first.Select(m => m.S("id")).ToArray();
             T.Equal(ids.Distinct().Count(), ids.Length);
             T.Equal(first.Count(m => m.S("kind") == "text" && m.S("role") == "assistant"), sample.Arr("turns").Sum(t => t.Arr("items").Count(i => i.S("type") == "agentMessage" && i.S("text") != "")));
-            T.Is(first.Where(m => m.S("role") == "assistant" && m.S("kind") is "text" or "reasoning").All(m => !m.G("meta").S("sourceItemId").StartsWith("item-", StringComparison.Ordinal)));
+            T.Is(first.All(m => m.G("meta").S("sourceItemId") != ""));
             f.Bridge.Hydrate(thread);
             T.Is(ids.SequenceEqual(f.Bridge.Messages.ForThread(thread.S("id")).Select(m => m.S("id"))));
             var overlapped = new MessageStore(); long seq = 0;
@@ -40,54 +40,31 @@ internal sealed partial class BridgeRuntime
             T.Is(first.Select(m => m.B("streaming")).SequenceEqual(settled.Select(m => m.B("streaming"))));
             Console.WriteLine("Verified durable history: " + ids.Length + " messages; live fragments, repeated hydration and late replay preserve identity, content and order");
         });
-        static JsonObject Row(string type, JsonObject payload) => J.O(("type", type), ("payload", payload));
-        static JsonObject Event(string type, params (string Key, object? Value)[] fields) => Row("event_msg", J.Merge(J.O(("type", type)), J.O(fields)));
-        static JsonObject Reply(string id) => Row("response_item", J.O(("type", "message"), ("id", id), ("role", "assistant"), ("phase", "final_answer")));
-        static JsonObject Snapshot(string id, string text) => J.O(("id", id), ("type", "agentMessage"), ("phase", "final_answer"), ("text", text));
-        static string Write(Fixture f, params JsonObject[] rows)
-        {
-            string path = Path.Combine(f.Directory, "rollout.jsonl");
-            File.WriteAllText(path, string.Join('\n', rows.Select(x => x.Wire())) + "\n", new System.Text.UTF8Encoding(false)); return path;
-        }
-        T.Add("history-identity/durable-occurrences-preserve-identical-replies", f => {
-            var h = new HistoryIdentity();
-            string path = Write(f, Row("session_meta", J.O(("id", "a"))), Event("task_started", ("turn_id", "turn-a")),
-                Event("agent_message", ("message", "same"), ("phase", "final_answer")), Reply("msg-first"),
-                Event("agent_message", ("message", "same"), ("phase", "final_answer")), Reply("msg-second"), Event("task_complete", ("turn_id", "turn-a")));
-            h.Register("a", path); var items = h.Resolve("a", "turn-a", new[] { Snapshot("item-1", "same"), Snapshot("item-2", "same") });
-            T.Equal(items[0].S("id"), "msg-first"); T.Equal(items[1].S("id"), "msg-second"); T.Is(items.All(x => x.B("sourceCompleted")));
+        static JsonObject Snapshot(string id, string text) => J.O(("id", id), ("type", "agentMessage"), ("phase", "final_answer"), ("text", text), ("sourceCompleted", true));
+        T.Add("history-identity/native-occurrences-preserve-identical-replies", f => {
+            var items = new[] { Snapshot("item-1", "same"), Snapshot("item-2", "same") };
             var normalized = items.Select(x => f.Bridge.Normalizer.Normalize(x, J.O(("threadId", "a"), ("turnId", "turn-a")))!).ToArray();
             f.Bridge.Messages.ApplySnapshot("a", "turn-a", normalized, "first", long.MaxValue);
             f.Bridge.Messages.ApplySnapshot("a", "turn-a", normalized, "second", long.MaxValue);
             T.Equal(f.Bridge.Messages.ForThread("a").Count, 2);
+            T.Is(f.Bridge.Messages.ForThread("a").Select(x => x.G("meta").S("sourceItemId")).SequenceEqual(new[] { "item-1", "item-2" }));
         });
-        T.Add("history-identity/grouped-reasoning-retains-each-response-identity", f => {
-            var h = new HistoryIdentity();
-            JsonObject Reasoning(string id) => Row("response_item", J.O(("type", "reasoning"), ("id", id)));
-            string path = Write(f, Row("session_meta", J.O(("id", "a"))), Event("task_started", ("turn_id", "turn-a")),
-                Event("agent_reasoning", ("text", "one")), Reasoning("rs-one"),
-                Event("agent_reasoning", ("text", "two")), Reasoning("rs-two"),
-                Event("agent_reasoning", ("text", "part-a")), Event("agent_reasoning", ("text", "part-b")), Reasoning("rs-three"),
-                Event("task_complete", ("turn_id", "turn-a")));
-            h.Register("a", path);
-            var resolved = h.Resolve("a", "turn-a", new[] { J.O(("id", "item-7"), ("type", "reasoning"), ("summary", J.Strings(["one", "two", "part-a", "part-b"])), ("content", new JsonArray())) });
-            T.Is(resolved.Select(x => x.S("id")).SequenceEqual(new[] { "rs-one", "rs-two", "rs-three" }));
-            T.Equal(resolved[2].Arr("summary").Count(), 2);
+        T.Add("history-identity/native-reasoning-retains-each-response-identity", f => {
+            JsonObject Reasoning(string id, params string[] parts) => J.O(("id", id), ("type", "reasoning"), ("summary", J.Strings(parts)), ("content", new JsonArray()));
+            var items = new[] { Reasoning("rs-one", "one"), Reasoning("rs-two", "two"), Reasoning("rs-three", "part-a", "part-b") };
             var n = f.Bridge.Normalizer; var context = J.O(("threadId", "a"), ("turnId", "turn-a"));
-            f.Bridge.Messages.ApplySnapshot("a", "turn-a", resolved.Select(i => n.Normalize(i, context)!).ToArray(), "reasoning", long.MaxValue);
+            f.Bridge.Messages.ApplySnapshot("a", "turn-a", items.Select(i => n.Normalize(i, context)!).ToArray(), "reasoning", long.MaxValue);
             T.Equal(f.Bridge.Messages.ForThread("a").Count, 3);
+            T.Equal(f.Bridge.Messages.GetSource("a", "turn-a", "rs-three").S("text"), "part-a\n\npart-b");
         });
-        T.Add("history-identity/partial-record-retries-without-publishing-an-alias", f => {
-            var h = new HistoryIdentity();
-            string path = Write(f, Row("session_meta", J.O(("id", "a"))), Event("task_started", ("turn_id", "turn-a")), Event("agent_message", ("message", "🙂中"), ("phase", "final_answer")));
-            h.Register("a", path); var snapshot = new[] { Snapshot("item-1", "🙂中") };
-            T.Throws(() => h.Resolve("a", "turn-a", snapshot), "awaiting");
-            byte[] raw = System.Text.Encoding.UTF8.GetBytes(Reply("msg-original").Wire() + "\n");
-            using (var file = new FileStream(path, FileMode.Append)) file.Write(raw.AsSpan(0, raw.Length - 3));
-            T.Throws(() => h.Resolve("a", "turn-a", snapshot), "awaiting");
-            using (var file = new FileStream(path, FileMode.Append)) file.Write(raw.AsSpan(raw.Length - 3));
-            T.Equal(h.Resolve("a", "turn-a", snapshot).Single().S("id"), "msg-original");
-            h.Register("wrong-thread", path); T.Throws(() => h.Resolve("wrong-thread", "turn-a", snapshot), "会话身份");
+        T.Add("history-identity/native-history-does-not-require-a-rollout-file", f => {
+            var thread = J.O(("id", "fork"), ("path", Path.Combine(f.Directory, "missing-rollout.jsonl")),
+                ("turns", new JsonArray(J.O(("id", "turn-a"), ("status", "completed"), ("items", new JsonArray(Snapshot("item-1", "answer")))))));
+            f.Bridge.Hydrate(thread);
+            T.Equal(f.Bridge.Messages.ForThread("fork").Single().S("text"), "answer");
+            T.Equal(f.Bridge.Messages.ForThread("fork").Single().G("meta").S("sourceItemId"), "item-1");
+            f.Bridge.Hydrate(thread);
+            T.Equal(f.Bridge.Messages.ForThread("fork").Count, 1);
         });
         T.Add("message-store/snapshot-transaction-rolls-back-content-and-order", f => {
             var s = f.Bridge.Messages; s.Upsert(T.Message("one", "original")); long revision = s.Revision;
@@ -114,10 +91,7 @@ internal sealed partial class BridgeRuntime
             }
         });
         T.Add("message-store/arrival-permutations-converge-on-identity-and-order", f => {
-            var h = new HistoryIdentity(); string path = Write(f, Row("session_meta", J.O(("id", "a"))), Event("task_started", ("turn_id", "turn-a")),
-                Event("agent_message", ("message", "answer"), ("phase", "final_answer")), Reply("msg-a"), Event("task_complete", ("turn_id", "turn-a")));
-            h.Register("a", path); var resolved = h.Resolve("a", "turn-a", new[] { Snapshot("item-19", "answer") });
-            var normal = f.Bridge.Normalizer.Normalize(resolved.Single(), J.O(("threadId", "a"), ("turnId", "turn-a")))!;
+            var normal = f.Bridge.Normalizer.Normalize(Snapshot("msg-a", "answer"), J.O(("threadId", "a"), ("turnId", "turn-a")))!;
             JsonObject Message(string id, string text, long seq, bool streaming, bool terminal = false)
             {
                 var m = T.Message(id, text, stream: streaming); var meta = m.G("meta")!.AsObject(); meta["proxyEventSeq"] = seq; meta["sourceCompleted"] = terminal; return m;

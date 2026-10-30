@@ -127,6 +127,11 @@ export function createPhoneConnection({
     else reconnect();
   }
 
+  function networkLost() {
+    invalidate();
+    onClose({ code: 1006, reason: "network offline" }, { generation: transport.generation });
+  }
+
   function invalidate() {
     clearTimeout(reconnectTimer);
     heartbeat.clear();
@@ -142,6 +147,7 @@ export function createPhoneConnection({
     reconnect,
     syncAfterForeground,
     networkRestored,
+    networkLost,
     invalidate,
     send,
     isOpen,

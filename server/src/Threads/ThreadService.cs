@@ -10,7 +10,6 @@ internal sealed partial class BridgeRuntime
     private readonly HashSet<string> historyRead = [];
     private readonly Dictionary<string, long> historyRetryAt = [];
     private readonly Dictionary<string, long> localCreation = [];
-    private readonly HistoryIdentity historyIdentities = new();
     // Invalidation and replacement plans make earlier asynchronous reads obsolete.
     private readonly Dictionary<string, long> threadGenerations = [], historyPlans = [];
     private static bool GenericName(string name) => new[] { "", "未命名会话", "当前会话", "新会话", "新对话", "new thread", "new conversation", "untitled", "untitled thread", "unnamed thread" }.Contains(name.Trim().ToLowerInvariant());
@@ -18,7 +17,6 @@ internal sealed partial class BridgeRuntime
     private void Remember(JsonNode? thread)
     {
         string id = thread.S("id"); if (id == "") return;
-        historyIdentities.Register(id, thread.S("path"));
         if (Internal(thread)) { internalThreads.Add(id); return; }
         if (SubAgent(thread)) { subAgents.Add(id); return; }
         Threads.TryGetValue(id, out var previous);
@@ -26,7 +24,7 @@ internal sealed partial class BridgeRuntime
         string name = thread.S("name").Trim(); if (GenericName(name) && previous is not null) name = previous.S("name"); if (name == "") name = "未命名会话";
         var summary = J.Merge(previous, J.O(("id", id), ("name", name), ("cwd", thread.G("cwd") ?? previous.G("cwd")), ("source", thread.G("source") ?? previous.G("source")), ("parentThreadId", thread.G("parentThreadId")), ("status", thread.G("status") is not null ? Status(thread.G("status")) : previous.S("status", "unknown")), ("recencyAt", recent > 0 ? recent : previous.N("recencyAt")), ("updatedAt", recent > 0 ? recent : previous.N("updatedAt")), ("createdAt", J.Epoch(thread.G("createdAt")) is > 0 and var created ? created : previous.N("createdAt", recent))));
         if (thread.S("preview") != "") summary["preview"] = thread.S("preview"); Threads[id] = summary;
-        if (!runtimes.ContainsKey(id) && summary.S("status") == "running") { var runtime = Runtime(id); runtime.Busy = true; runtime.Started = J.Now; runtime.Revision++; }
+        if (ReadRuntime(id).Busy) summary["status"] = "running";
     }
     public JsonObject DefaultSettings()
     {
@@ -74,14 +72,12 @@ internal sealed partial class BridgeRuntime
             Ready(); long requested = J.Now; var revisions = runtimes.ToDictionary(x => x.Key, x => x.Value.Revision); var seen = new HashSet<string>(); string? cursor = null;
             for (int page = 0; page < 10; page++)
             {
-                await WaitWrites();
                 var response = await Router.Request("thread/list", J.O(("cursor", cursor), ("limit", 100), ("sortKey", "recency_at"), ("sortDirection", "desc"), ("archived", false), ("sourceKinds", J.Strings(["cli", "vscode", "appServer", "exec", "unknown"]))));
                 foreach (var thread in response.Arr("data"))
                 {
                     string tid = thread.S("id"); Remember(thread); seen.Add(tid); var r = Runtime(tid);
                     if (r.Revision != revisions.GetValueOrDefault(tid)) continue;
-                    bool busy = Status(thread.G("status")) == "running";
-                    if (busy != r.Busy && (busy || r.Turn == "")) { r.Busy = busy; r.Started = busy ? (r.Started > 0 ? r.Started : J.Now) : 0; r.Revision++; if (busy && r.Turn == "") EventLoop.Observe(EnsureHydrated(tid, true)); }
+                    if (Status(thread.G("status")) == "running" && r.Turn == "") EventLoop.Observe(RefreshActiveTurn(tid));
                 }
                 string next = response.S("nextCursor"); if (next == "" || next == cursor) break; cursor = next;
             }
@@ -96,6 +92,36 @@ internal sealed partial class BridgeRuntime
         if (Router.Resuming.TryGetValue(tid, out var task)) return task;
         if (!force && Router.Ready.Contains(tid)) return Task.FromResult<JsonNode>(new JsonObject());
         var next = ResumeCore(tid, select); Router.Resuming[tid] = next; return next;
+    }
+    private readonly Dictionary<string, Task<string>> activeTurnReads = [];
+    private Task<string> RefreshActiveTurn(string tid)
+    {
+        if (activeTurnReads.TryGetValue(tid, out var existing)) return existing;
+        var work = RefreshActiveTurnCore(tid); activeTurnReads[tid] = work; return work;
+    }
+    private async Task<string> RefreshActiveTurnCore(string tid)
+    {
+        await Task.Yield();
+        long generation = threadGenerations.GetValueOrDefault(tid), revision = Runtime(tid).Revision;
+        try
+        {
+            // 控制操作直接读取最新轮次，不等待历史消息重建或其他会话的写队列。
+            var response = await Router.Request("thread/read", J.O(("threadId", tid), ("includeTurns", false)));
+            var thread = response.G("thread");
+            if (thread.S("id") != tid) throw new IOException("运行会话身份不一致");
+            var turns = response.B("desktopSnapshot") ? thread.Arr("turns") : (await Router.Request("thread/turns/list", J.O(("threadId", tid), ("cursor", null), ("limit", 1), ("itemsView", "summary"), ("sortDirection", "desc")))).Arr("data");
+            if (threadGenerations.GetValueOrDefault(tid) != generation) return "";
+            var r = Runtime(tid);
+            if (r.Revision != revision) return r.Turn;
+            var latest = turns.OrderBy(t => J.Epoch(t.G("startedAt")) is > 0 and var stamp ? stamp : J.UuidTime(t.S("id"))).LastOrDefault();
+            if (latest.S("status") == "inProgress") StartTurn(tid, latest.S("id"), J.Epoch(latest.G("startedAt")));
+            else if (latest.S("status") is "completed" or "interrupted" or "failed")
+            {
+                if (r.Turn == latest.S("id")) FinishTurn(tid, r.Turn, J.Epoch(latest.G("startedAt")), J.Epoch(latest.G("completedAt")), false);
+            }
+            Broadcast(); return r.Turn;
+        }
+        finally { activeTurnReads.Remove(tid); }
     }
     private async Task<JsonNode> ResumeCore(string tid, bool select)
     {
@@ -127,7 +153,7 @@ internal sealed partial class BridgeRuntime
         {
             if (Runtime(tid).Busy && Router.Ready.Contains(tid) && localCreation.ContainsKey(tid)) return new JsonObject();
             if (!Router.Ready.Contains(tid)) return await Resume(tid, true);
-            await WaitWrites(); if (threadGenerations.GetValueOrDefault(tid) != generation) return new JsonObject();
+            await WaitWrites(tid); if (threadGenerations.GetValueOrDefault(tid) != generation) return new JsonObject();
             long revision = Messages.Revision, runtimeRevision = Runtime(tid).Revision;
             var result = await Router.Request("thread/read", J.O(("threadId", tid), ("includeTurns", false)));
             if (threadGenerations.GetValueOrDefault(tid) != generation || historyPlans.GetValueOrDefault(tid) != plan) return result;
@@ -175,38 +201,36 @@ internal sealed partial class BridgeRuntime
         {
             string turnId = turn.S("id"); if (Messages.RolledBack.Contains((tid, turnId))) { rolled = true; continue; }
             bool running = turn.S("status") == "inProgress";
+            bool terminal = turn.S("status") is "completed" or "interrupted" or "failed";
+            // 旧读取返回后不能把实时通知建立的活动轮次判为已完成。
+            if (terminal && Runtime(tid).Turn == turnId && Runtime(tid).Revision > runtimeRevision) continue;
             if (running && Messages.TurnCompleted(tid, turnId)) { if (turnId == latest.S("id")) skipRuntime = true; continue; }
             if (running && turnId == latest.S("id")) active = turn;
             long start = J.Epoch(turn.G("startedAt")), end = J.Epoch(turn.G("completedAt"));
             RememberTiming(tid, turnId, start, end);
-            IReadOnlyList<JsonObject> sourceItems;
-            try { sourceItems = historyIdentities.Resolve(tid, turnId, turn.Arr("items")); }
-            catch (BridgeException e) when (e.Code == "history_identity_pending")
-            {
-                // Persistence may still be committing the response identity. Keep
-                // the current turn intact and retry without failing phone selection.
-                complete = false; historyRead.Add(tid); historyRetryAt[tid] = J.Now + 1000; continue;
-            }
             var staged = new List<JsonObject>();
-            foreach (var item in sourceItems)
+            // 历史与实时消息统一使用 App Server 提供的身份；item-N 同样是合法身份。
+            foreach (var item in turn.Arr("items"))
             {
                 if (item.S("type") == "plan" && !running) continue;
                 var message = Normalizer.Normalize(item, J.O(("threadId", tid), ("turnId", turnId), ("createdAt", start), ("completedAt", end), ("turnOrderAt", J.UuidTime(turnId) is > 0 and var stamp ? stamp : start), ("sourceCompleted", item.B("sourceCompleted") || !running), ("streaming", running && !item.B("sourceCompleted") && (item.S("status") == "inProgress" || item.S("type") == "plan"))));
                 if (message is not null) staged.Add(message);
             }
             Messages.ApplySnapshot(tid, turnId, staged, snapshot, revision);
-            if (!running) Messages.CompleteTurn(tid, turnId);
+            if (terminal) Messages.CompleteTurn(tid, turnId);
             if (running && turn.S("diff") != "") UpdateDiff(tid, turnId, turn.S("diff"), true);
             if (running && turn.S("diff") == "") RestoreLiveDiff(tid, turnId, start);
-            if (!running) CompleteDiff(tid, turnId, start, end);
+            if (terminal) CompleteDiff(tid, turnId, start, end);
         }
         var r = Runtime(tid);
         if (!skipRuntime && !rolled && r.Revision <= runtimeRevision)
         {
-            bool busy = active is not null || thread.G("status").S("type") == "active";
-            if (busy) { r.Busy = true; r.Turn = active.S("id", r.Turn); r.Started = J.Epoch(active.G("startedAt")) is > 0 and var start ? start : r.Started > 0 ? r.Started : J.Now; }
-            else { r.Busy = false; r.Turn = ""; r.Started = 0; r.ReplyStarted = 0; }
-            r.Revision++; SetStatus(tid, busy ? "running" : "idle");
+            if (active is not null) StartTurn(tid, active.S("id"), J.Epoch(active.G("startedAt")));
+            else if (latest.S("status") is "completed" or "interrupted" or "failed")
+            {
+                r.Busy = false; r.Turn = ""; r.Started = 0; r.ReplyStarted = 0;
+                r.Revision++; SetStatus(tid, "idle");
+            }
         }
         Broadcast(); return complete;
     }
@@ -219,7 +243,7 @@ internal sealed partial class BridgeRuntime
             var cursors = new HashSet<string>();
             while (Router.Connected)
             {
-                await WaitWrites(); if (threadGenerations.GetValueOrDefault(tid) != generation) return;
+                await WaitWrites(tid); if (threadGenerations.GetValueOrDefault(tid) != generation) return;
                 long revision = Messages.Revision, plan = historyPlans.GetValueOrDefault(tid);
                 if (historyCursor.TryGetValue(tid, out var cursor))
                 {

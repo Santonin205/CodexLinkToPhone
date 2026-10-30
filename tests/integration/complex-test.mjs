@@ -1149,7 +1149,7 @@ try {
   });
 
   await runStep("停止后完成态 diff 和处理时长回到时间线", async () => {
-    sendPhone({ type: "turn:interrupt" });
+    sendPhone({ type: "turn:interrupt", expectedTurnId: "turn-a" });
     await parentRequest(105, "test/complete");
     await waitForPhoneState((state) =>
       state.currentThreadId === "thread-a" &&
@@ -1200,124 +1200,138 @@ try {
     assert(refreshedCardIndex > refreshedFinalIndex, "刷新后完成态 diff 卡片仍应跟在最终助手回复之后");
   });
 
-  await runStep("电脑端 revert 后修改重发只保留新消息", async () => {
-    const fixture = (await parentRequest(1230, "test/create-edit-history", {
-      threadId: "thread-edit-desktop",
-      oldText: "电脑端修改前文字"
-    })).result;
-    sendPhone({ type: "thread:open", threadId: fixture.threadId });
-    await waitForPhoneState((state) =>
-      state.currentThreadId === fixture.threadId &&
-      state.busy === false &&
-      state.messages.some((message) => matchesMessage(message, fixture.editMessageId) && messageImages(message).length === 1)
-    );
-    const hydratedImage = phoneState.messages.find((message) => matchesMessage(message, fixture.editMessageId))?.meta?.images?.[0];
-    assert(hydratedImage && !String(hydratedImage.url || "").startsWith("data:image/"), "手机状态不能携带 Base64 图片正文");
-    assert(String(hydratedImage?.url || "").includes("/local-image?"), "历史图片必须通过桥的本地图片 URL 提供");
-    assert(!JSON.stringify(phoneState.messages.find((message) => matchesMessage(message, fixture.editMessageId)) || {}).includes("data:image/"), "手机消息元数据不能藏入 Base64 图片正文");
+  for (const historyMode of ["paginated", "legacy", null]) {
+    const mode = historyMode || "unspecified";
+    const rollbackMethod = historyMode === "paginated" ? "thread/revert" : "thread/rollback";
+    await runStep(`${mode}: 电脑端回退后修改重发只保留新消息`, async () => {
+      const fixture = (await parentRequest(`1230-${mode}`, "test/create-edit-history", {
+        threadId: `thread-edit-desktop-${mode}`,
+        historyMode,
+        oldText: "电脑端修改前文字"
+      })).result;
+      sendPhone({ type: "thread:open", threadId: fixture.threadId });
+      await waitForPhoneState((state) =>
+        state.currentThreadId === fixture.threadId &&
+        state.busy === false &&
+        state.messages.some((message) => matchesMessage(message, fixture.editMessageId) && messageImages(message).length === 1)
+      );
+      const hydratedImage = phoneState.messages.find((message) => matchesMessage(message, fixture.editMessageId))?.meta?.images?.[0];
+      assert(hydratedImage && !String(hydratedImage.url || "").startsWith("data:image/"), "手机状态不能携带 Base64 图片正文");
+      assert(String(hydratedImage?.url || "").includes("/local-image?"), "历史图片必须通过桥的本地图片 URL 提供");
+      assert(!JSON.stringify(phoneState.messages.find((message) => matchesMessage(message, fixture.editMessageId)) || {}).includes("data:image/"), "手机消息元数据不能藏入 Base64 图片正文");
 
-    await parentRequest(1231, "thread/revert", { threadId: fixture.threadId, beforeTurnId: fixture.editTurnId });
-    const editedText = "电脑端修改后的唯一文字";
-    await parentRequest(1232, "turn/start", {
-      threadId: fixture.threadId,
-      clientUserMessageId: "desktop-edit-regression",
-      input: [{ type: "text", text: editedText, text_elements: [] }]
+      const rollback = await parentRequest(`1231-${mode}`, rollbackMethod, historyMode === "paginated"
+        ? { threadId: fixture.threadId, beforeTurnId: fixture.editTurnId }
+        : { threadId: fixture.threadId, numTurns: 1 });
+      assert(!rollback.error, "电脑端回退必须成功");
+      const editedText = "电脑端修改后的唯一文字";
+      await parentRequest(`1232-${mode}`, "turn/start", {
+        threadId: fixture.threadId,
+        clientUserMessageId: `desktop-edit-regression-${mode}`,
+        input: [{ type: "text", text: editedText, text_elements: [] }]
+      });
+      await waitForPhoneState((state) =>
+        state.currentThreadId === fixture.threadId &&
+        state.messages.some((message) => message.role === "user" && String(message.text || "") === editedText)
+      );
+      assert(countMessages((message) => message.role === "user" && String(message.text || "") === fixture.oldText) === 0, "电脑端编辑后不能保留修改前消息");
+      assert(!phoneState.messages.some((message) => messageTurnId(message) === fixture.editTurnId), "revert 的旧 turn 普通消息、计划和 diff 必须全部消失");
+      assert(!phoneState.messages.some((message) => messageImages(message).some((image) => String(image.name || "") === "old-image.png")), "电脑端编辑后原图片必须消失");
+      assert(countMessages((message) => message.role === "user" && String(message.text || "") === editedText) === 1, "电脑端编辑后的文字只能出现一次");
+      await parentRequest(`1233-${mode}`, "test/complete-phone-turn", { threadId: fixture.threadId });
+      await waitForPhoneState((state) => state.currentThreadId === fixture.threadId && state.busy === false);
     });
-    await waitForPhoneState((state) =>
-      state.currentThreadId === fixture.threadId &&
-      state.messages.some((message) => message.role === "user" && String(message.text || "") === editedText)
-    );
-    assert(countMessages((message) => message.role === "user" && String(message.text || "") === fixture.oldText) === 0, "电脑端编辑后不能保留修改前消息");
-    assert(!phoneState.messages.some((message) => messageTurnId(message) === fixture.editTurnId), "revert 的旧 turn 普通消息、计划和 diff 必须全部消失");
-    assert(!phoneState.messages.some((message) => messageImages(message).some((image) => String(image.name || "") === "old-image.png")), "电脑端编辑后原图片必须消失");
-    assert(countMessages((message) => message.role === "user" && String(message.text || "") === editedText) === 1, "电脑端编辑后的文字只能出现一次");
-    await parentRequest(1233, "test/complete-phone-turn", { threadId: fixture.threadId });
-    await waitForPhoneState((state) => state.currentThreadId === fixture.threadId && state.busy === false);
-  });
 
-  await runStep("手机编辑只 revert 一次且丢弃原图片", async () => {
-    const fixture = (await parentRequest(1234, "test/create-edit-history", {
-      threadId: "thread-edit-phone",
-      oldText: "手机端修改前文字"
-    })).result;
-    sendPhone({ type: "thread:open", threadId: fixture.threadId });
-    await waitForPhoneState((state) =>
-      state.currentThreadId === fixture.threadId &&
-      state.busy === false &&
-      state.messages.some((message) => matchesMessage(message, fixture.editMessageId))
-    );
-    const before = await readFakeLog();
-    const requestId = "phone-edit-idempotent-request";
-    const editedText = "手机端修改后的唯一文字";
-    const payload = {
-      type: "message:edit",
-      requestId,
-      threadId: fixture.threadId,
-      threadRevision: phoneState.threadRevision,
-      // 扩展按 turnId 编辑，不因服务器回填后的 messageId 变化而拒绝新文字。
-      messageId: `${fixture.editMessageId}-stale-after-hydration`,
-      turnId: fixture.editTurnId,
-      text: editedText,
-      images: []
-    };
-    sendPhone(payload);
-    sendPhone(payload);
-    await waitFor(() => phoneEditResults.some((result) => result.requestId === requestId && result.ok), 10_000, "phone edit result");
-    await waitForPhoneState((state) =>
-      state.currentThreadId === fixture.threadId &&
-      state.messages.some((message) => message.role === "user" && String(message.text || "") === editedText)
-    );
-    const after = await readFakeLog();
-    const newRequests = after.slice(before.length).filter((entry) => entry.type === "request" && entry.params?.threadId === fixture.threadId);
-    const reverts = newRequests.filter((entry) => entry.method === "thread/revert");
-    const starts = newRequests.filter((entry) => entry.method === "turn/start" && entry.params?.input?.some((input) => input?.text === editedText));
-    assert(reverts.length === 1 && reverts[0].params?.beforeTurnId === fixture.editTurnId, "同一手机编辑 requestId 必须只 revert 目标轮一次");
-    assert(starts.length === 1, "同一手机编辑 requestId 必须只启动一个新 turn");
-    assert(starts[0].params.input.length === 1 && starts[0].params.input[0].type === "text", "手机编辑重发只能携带修改后的文字，不能保留图片");
-    assert(!phoneState.messages.some((message) => String(message.text || "") === fixture.oldText), "手机编辑后不能保留修改前文字");
-    assert(!phoneState.messages.some((message) => messageTurnId(message) === fixture.editTurnId), "手机编辑后旧 turn 的计划、diff 和回复必须消失");
-    assert(!phoneState.messages.some((message) => messageImages(message).length), "手机编辑后的新消息不能携带旧图片");
-    assert(countMessages((message) => message.role === "user" && String(message.text || "") === editedText) === 1, "手机编辑后的文字只能出现一次");
-    await parentRequest(1235, "test/complete-phone-turn", { threadId: fixture.threadId });
-    await waitForPhoneState((state) => state.currentThreadId === fixture.threadId && state.busy === false);
-  });
+    await runStep(`${mode}: 手机编辑只回退一次且丢弃原图片`, async () => {
+      const fixture = (await parentRequest(`1234-${mode}`, "test/create-edit-history", {
+        threadId: `thread-edit-phone-${mode}`,
+        historyMode,
+        oldText: "手机端修改前文字"
+      })).result;
+      sendPhone({ type: "thread:open", threadId: fixture.threadId });
+      await waitForPhoneState((state) =>
+        state.currentThreadId === fixture.threadId &&
+        state.busy === false &&
+        state.messages.some((message) => matchesMessage(message, fixture.editMessageId))
+      );
+      const before = await readFakeLog();
+      const requestId = `phone-edit-idempotent-request-${mode}`;
+      const editedText = "手机端修改后的唯一文字";
+      const payload = {
+        type: "message:edit",
+        requestId,
+        threadId: fixture.threadId,
+        threadRevision: phoneState.threadRevision,
+        // 扩展按 turnId 编辑，不因服务器回填后的 messageId 变化而拒绝新文字。
+        messageId: `${fixture.editMessageId}-stale-after-hydration`,
+        turnId: fixture.editTurnId,
+        text: editedText,
+        images: []
+      };
+      sendPhone(payload);
+      sendPhone(payload);
+      await waitFor(() => phoneEditResults.some((result) => result.requestId === requestId && result.ok), 10_000, "phone edit result");
+      await waitForPhoneState((state) =>
+        state.currentThreadId === fixture.threadId &&
+        state.messages.some((message) => message.role === "user" && String(message.text || "") === editedText)
+      );
+      const after = await readFakeLog();
+      const newRequests = after.slice(before.length).filter((entry) => entry.type === "request" && entry.params?.threadId === fixture.threadId);
+      const reverts = newRequests.filter((entry) => ["thread/revert", "thread/rollback"].includes(entry.method));
+      const starts = newRequests.filter((entry) => entry.method === "turn/start" && entry.params?.input?.some((input) => input?.text === editedText));
+      assert(reverts.length === 1 && reverts[0].method === rollbackMethod, "必须按历史模式选择接口且只回退一次");
+      assert(historyMode === "paginated" ? reverts[0].params?.beforeTurnId === fixture.editTurnId : reverts[0].params?.numTurns === 1, "必须只回退目标轮");
+      assert(starts.length === 1, "同一手机编辑 requestId 必须只启动一个新 turn");
+      assert(starts[0].params.input.length === 1 && starts[0].params.input[0].type === "text", "手机编辑重发只能携带修改后的文字，不能保留图片");
+      assert(!phoneState.messages.some((message) => String(message.text || "") === fixture.oldText), "手机编辑后不能保留修改前文字");
+      assert(!phoneState.messages.some((message) => messageTurnId(message) === fixture.editTurnId), "手机编辑后旧 turn 的计划、diff 和回复必须消失");
+      assert(!phoneState.messages.some((message) => messageImages(message).length), "手机编辑后的新消息不能携带旧图片");
+      assert(countMessages((message) => message.role === "user" && String(message.text || "") === editedText) === 1, "手机编辑后的文字只能出现一次");
+      assert(phoneState.messages.some((message) => message.text === "保留的上一轮消息"), "回退不能误删之前的轮次");
+      await parentRequest(`1235-${mode}`, "test/complete-phone-turn", { threadId: fixture.threadId });
+      await waitForPhoneState((state) => state.currentThreadId === fixture.threadId && state.busy === false);
+    });
 
-  await runStep("手机编辑 revert 后发送失败可重试且不二次 revert", async () => {
-    const fixture = (await parentRequest(1236, "test/create-edit-history", {
-      threadId: "thread-edit-retry",
-      oldText: "编辑重试前文字"
-    })).result;
-    sendPhone({ type: "thread:open", threadId: fixture.threadId });
-    await waitForPhoneState((state) =>
-      state.currentThreadId === fixture.threadId &&
-      state.busy === false &&
-      state.messages.some((message) => matchesMessage(message, fixture.editMessageId))
-    );
-    const before = await readFakeLog();
-    const requestId = "phone-edit-retry-after-rollback";
-    const payload = {
-      type: "message:edit",
-      requestId,
-      threadId: fixture.threadId,
-      threadRevision: phoneState.threadRevision,
-      messageId: fixture.editMessageId,
-      turnId: fixture.editTurnId,
-      text: "编辑首发失败后重试",
-      images: []
-    };
-    sendPhone(payload);
-    await waitFor(() => phoneEditResults.some((result) =>
-      result.requestId === requestId && result.ok === false && result.message.includes("模拟编辑回滚后的首次发送失败")
-    ), 10_000, "first edit failure result");
-    sendPhone(payload);
-    await waitFor(() => phoneEditResults.some((result) => result.requestId === requestId && result.ok), 10_000, "retried edit result");
-    const requests = (await readFakeLog()).slice(before.length).filter((entry) => entry.type === "request" && entry.params?.threadId === fixture.threadId);
-    assert(requests.filter((entry) => entry.method === "thread/revert").length === 1, "编辑重试不能再次 revert");
-    assert(requests.filter((entry) => entry.method === "turn/start" && entry.params?.input?.some((input) => input?.text === payload.text)).length === 2, "首次 turn/start 失败后应使用同一编辑事务重试一次");
-    await waitForPhoneState((state) => state.messages.some((message) => message.role === "user" && message.text === payload.text));
-    await parentRequest(1237, "test/complete-phone-turn", { threadId: fixture.threadId });
-    await waitForPhoneState((state) => state.currentThreadId === fixture.threadId && state.busy === false);
-  });
+    await runStep(`${mode}: 手机编辑回退后发送失败可重试且不二次回退`, async () => {
+      const fixture = (await parentRequest(`1236-${mode}`, "test/create-edit-history", {
+        threadId: `thread-edit-retry-${mode}`,
+        historyMode,
+        oldText: "编辑重试前文字"
+      })).result;
+      sendPhone({ type: "thread:open", threadId: fixture.threadId });
+      await waitForPhoneState((state) =>
+        state.currentThreadId === fixture.threadId &&
+        state.busy === false &&
+        state.messages.some((message) => matchesMessage(message, fixture.editMessageId))
+      );
+      const before = await readFakeLog();
+      const requestId = `phone-edit-retry-after-rollback-${mode}`;
+      const payload = {
+        type: "message:edit",
+        requestId,
+        threadId: fixture.threadId,
+        threadRevision: phoneState.threadRevision,
+        messageId: fixture.editMessageId,
+        turnId: fixture.editTurnId,
+        text: `编辑首发失败后重试-${mode}`,
+        images: []
+      };
+      sendPhone(payload);
+      await waitFor(() => phoneEditResults.some((result) =>
+        result.requestId === requestId && result.ok === false && result.message.includes("模拟编辑回滚后的首次发送失败")
+      ), 10_000, "first edit failure result");
+      sendPhone(payload);
+      await waitFor(() => phoneEditResults.some((result) => result.requestId === requestId && result.ok), 10_000, "retried edit result");
+      const requests = (await readFakeLog()).slice(before.length).filter((entry) => entry.type === "request" && entry.params?.threadId === fixture.threadId);
+      const rollbacks = requests.filter((entry) => ["thread/revert", "thread/rollback"].includes(entry.method));
+      assert(rollbacks.length === 1 && rollbacks[0].method === rollbackMethod, "编辑重试不能再次回退或改用另一接口");
+      assert(requests.filter((entry) => entry.method === "turn/start" && entry.params?.input?.some((input) => input?.text === payload.text)).length === 2, "首次 turn/start 失败后应使用同一编辑事务重试一次");
+      await waitForPhoneState((state) => state.messages.some((message) => message.role === "user" && message.text === payload.text));
+      await parentRequest(`1237-${mode}`, "test/complete-phone-turn", { threadId: fixture.threadId });
+      await waitForPhoneState((state) => state.currentThreadId === fixture.threadId && state.busy === false);
+    });
+
+  }
 
   await runStep("图片发送失败不留下重复本地图文", async () => {
     sendPhone({ type: "thread:new" });

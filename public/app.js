@@ -45,7 +45,6 @@ const {
   isCompletedTurnDiffCard, displayTextForMessage, cleanDisplayText,
   isToolLike, toolTitle, toolOutput, toolStatusKey, roleLabel
 } = createMessagePresentation({ getState: () => state, getToken: () => token, formatElapsed });
-let reconnectThreadTimer = null;
 let fullStateSeenGeneration = -1;
 let stateResponseRevision = 0;
 let preferredReconnectThreadId = "";
@@ -68,10 +67,9 @@ let earlierMessagesScrollAnchor = null;
 let pendingEarlierMessages = null;
 let pendingImageReads = 0;
 let interruptPending = false;
-let interruptTimer = null;
+let interruptRequest = null;
 let pendingInterruptPlanKey = "";
 let pendingSettings = null;
-let settingsTimer = null;
 let optimisticThreadId = null;
 let optimisticThreadContext = null;
 // 会话切换期间保留最近一次已知列表，等待服务端权威状态到达。
@@ -81,8 +79,6 @@ let composerDraftThreadId = "";
 let suppressNextThreadDraftSave = false;
 let draftHydrationComplete = false;
 
-const SUBMISSION_TIMEOUT_MS = 10000;
-const PASSIVE_OPERATION_TIMEOUT_MS = 15000;
 const MAX_DRAFT_IMAGES = 6;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_DRAFT_IMAGE_TOTAL_BYTES = 12 * 1024 * 1024;
@@ -417,7 +413,7 @@ const messageEditor = createMessageEditor({
   getState: () => state,
   getMessages: () => timeline.messages(),
   isMobileView,
-  isConnected: () => !awaitingSocketState && state?.codex?.status === "connected" && phoneConnection.isOpen(),
+  isConnected: isConversationReady,
   isThreadRunning: () => currentThreadIsRunning(),
   getPendingSubmission: () => submissions.pending,
   getRecoverableSubmission: () => submissions.recoverable,
@@ -439,7 +435,6 @@ const messageEditor = createMessageEditor({
   }
 });
 const submissions = createSubmissionController({
-  timeoutMs: SUBMISSION_TIMEOUT_MS,
   send: (payload) => send(payload),
   persistSubmission: (submission) => draftStore.persistSubmission(submission),
   deletePersistedSubmission: (requestId) => draftStore.deletePersistedSubmission(requestId),
@@ -457,6 +452,7 @@ const submissions = createSubmissionController({
   getMessages: () => state?.messages || [],
   belongsToCurrentThread: (submission) => submissionBelongsToCurrentThread(submission),
   validateRetry: (submission) => {
+    if (!isConversationReady()) return "会话连接恢复后再重试发送";
     if (pendingImageReads) return "当前操作完成后再重试发送";
     const currentThreadId = state?.currentThreadId || "";
     return submission.threadId && currentThreadId !== submission.threadId ? "请先返回原会话再重试发送" : "";
@@ -490,19 +486,27 @@ const submissions = createSubmissionController({
   onDefiniteFailure: (submission, payload) => {
     if (submission.payload.type === "message:edit") {
       messageEditor.clear();
-      lastMessageKey = "";
     }
     restoreSubmissionDraftIfEmpty(submission);
     updateComposerState();
-    if (submissionBelongsToCurrentThread(submission)) showSubmissionRetry(publicOperationErrorMessage(payload, "消息发送失败"), submission);
+    if (submissionBelongsToCurrentThread(submission)) {
+      toast(payload.cancelled ? "已取消发送" : publicOperationErrorMessage(payload, "消息发送失败"), { tone: payload.cancelled ? "success" : "error" });
+    }
   },
   onAccepted: (submission, payload) => {
     if (submission.payload.type === "message:edit") {
       messageEditor.clear();
-      lastMessageKey = "";
     } else {
       const acceptedThreadId = payload.threadId || submission.threadId || state?.currentThreadId || "";
       clearSubmittedDraftIfUnchanged(submission, acceptedThreadId);
+      // 新会话创建期间断线，回执查询负责把这次提交绑定到真实会话。
+      if (acceptedThreadId && !submission.payload.threadId && !state?.currentThreadId
+        && (!optimisticThreadContext || !optimisticThreadContext.targetThreadId)) {
+        if (submissionMatchesCurrentDraft(submission)) clearDraft();
+        const requestId = createClientId();
+        optimisticSwitchThread(acceptedThreadId, snapshotCurrentDraft(), requestId);
+        send({ type: "thread:open", threadId: acceptedThreadId, requestId });
+      }
     }
     updateComposerState();
   },
@@ -588,7 +592,7 @@ const composerControls = createComposerControls({
   contextRing: elements.contextRing,
   composer: elements.composer,
   getState: () => state,
-  isAwaitingState: () => awaitingSocketState,
+  isAwaitingState: () => !isConversationReady(),
   hasPendingSubmission: () => Boolean(submissions.pending),
   getPendingSettings: () => pendingSettings,
   isSocketOpen: () => phoneConnection.isOpen(),
@@ -701,14 +705,16 @@ document.addEventListener("keydown", (event) => {
 
 elements.composer.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (submissions.pending || pendingImageReads || pendingSettings) return;
+  if (!isConversationReady() || interruptPending) return;
+  if (pendingImageReads || pendingSettings) return;
   const rawText = elements.promptInput.value;
   const text = rawText.trim();
   const running = currentThreadIsRunning();
-  if (!text && !draftImages.length && !draftAnnotations.length && running) {
+  if (!text && !draftImages.length && !draftAnnotations.length && (running || submissions.pending)) {
     requestTurnInterrupt();
     return;
   }
+  if (submissions.pending) return;
   if (!text && !draftImages.length && !draftAnnotations.length) return;
   if (submissions.recoverable && submissionMatchesCurrentDraft(submissions.recoverable)) {
     submissions.retry(submissions.recoverable);
@@ -729,7 +735,10 @@ elements.composer.addEventListener("submit", (event) => {
 elements.promptInput.addEventListener("input", () => {
   composerEditRevision++;
   autosize();
-  saveCurrentDraft(undefined, { userEdit: true });
+  const clearedRequestId = submissions.recoverable && !elements.promptInput.value
+    && draftImages.length === 0 && draftAnnotations.length === 0
+    ? submissions.recoverable.payload.requestId : "";
+  saveCurrentDraft(undefined, { userEdit: true, submissionRequestId: clearedRequestId });
   if (submissions.recoverable && !submissionMatchesCurrentDraft(submissions.recoverable)) {
     dismissToast(`submission-${submissions.recoverable.payload.requestId}`);
   }
@@ -789,6 +798,7 @@ window.addEventListener("online", () => {
   if (!token || document.visibilityState !== "visible") return;
   phoneConnection.networkRestored();
 });
+window.addEventListener("offline", () => phoneConnection.networkLost());
 window.addEventListener("pagehide", () => {
   saveCurrentDraft();
   saveCurrentThreadScroll();
@@ -806,20 +816,23 @@ function startNewThread() {
   }
   const previousDraft = snapshotCurrentDraft();
   saveCurrentDraft();
-  optimisticSwitchThread("", previousDraft);
+  const requestId = createClientId();
+  optimisticSwitchThread("", previousDraft, requestId);
   closeSidebar();
-  send({ type: "thread:new", requestId: createClientId() });
+  send({ type: "thread:new", requestId });
 }
 
-function optimisticSwitchThread(nextThreadId, previousDraft) {
+function optimisticSwitchThread(nextThreadId, previousDraft, requestId) {
   if (!state) return;
+  reconnectOpeningThreadId = "";
+  reconnectOpenRequestId = "";
+  reconnectOpenConfirmed = false;
   const previousThreadId = state.currentThreadId || "";
-  if (previousThreadId === nextThreadId) return;
   cacheCurrentThreadMessages();
   // 新建会话（目标为空）也用乐观标记保护：迟到的旧线程消息补丁
   // 不能灌回刚清空的对话流。空串表示“正在等待新建会话确认”。
   optimisticThreadId = nextThreadId === "" ? "" : (nextThreadId || null);
-  optimisticThreadContext = { targetThreadId: nextThreadId || null, previousThreadId: previousThreadId || null, previousDraft };
+  optimisticThreadContext = { requestId, targetThreadId: nextThreadId || null, previousThreadId: previousThreadId || null, previousDraft, confirmed: false };
   state = {
     ...state,
     currentThreadId: nextThreadId || null,
@@ -858,7 +871,7 @@ function snapshotCurrentDraft() {
   };
 }
 
-function saveCurrentDraft(threadId = currentDraftThreadId(), { userEdit = false } = {}) {
+function saveCurrentDraft(threadId = currentDraftThreadId(), { userEdit = false, submissionRequestId = "" } = {}) {
   const key = draftKey(threadId);
   const draft = snapshotCurrentDraft();
   const previous = draftByThread.get(key);
@@ -867,6 +880,7 @@ function saveCurrentDraft(threadId = currentDraftThreadId(), { userEdit = false 
     && draftStore.draftContentPersistenceKey(previous) === draftStore.draftContentPersistenceKey(draft)) {
     draft.submissionRequestId = previous.submissionRequestId;
   }
+  if (submissionRequestId) draft.submissionRequestId = submissionRequestId;
   if (!draft.text && !draft.images.length && !draft.annotations.length) {
     if (!draftHydrationComplete && !userEdit) return;
     if (!userEdit && !draftByThread.has(key)) return;
@@ -908,6 +922,7 @@ function handleThreadChange(previousThreadId, nextThreadId) {
   if (previousThreadId !== nextThreadId) thinkingShimmer.disposeCurrent();
   if (previousThreadId !== nextThreadId) saveCurrentThreadScroll(previousThreadId);
   if (previousThreadId !== nextThreadId) messageEditor.clear();
+  if (previousThreadId !== nextThreadId) finishEarlierMessagesLoad(false);
   if (!submissions.pending && previousThreadId !== nextThreadId) {
     if (suppressNextThreadDraftSave) suppressNextThreadDraftSave = false;
     else saveCurrentDraft(previousThreadId);
@@ -932,7 +947,7 @@ function moveRecoveredSubmissionDraft(submission, threadId) {
   const draft = draftByThread.get(EMPTY_THREAD_DRAFT_KEY);
   if (draft?.submissionRequestId !== submission.payload.requestId) return;
   if (!draftByThread.has(threadId)) draftStore.persistDraft(threadId, draft);
-  deleteDraft(EMPTY_THREAD_DRAFT_KEY);
+  // 原草稿的请求归属保留到结算，避免切换时把已接受的内容另存为新草稿。
 }
 
 function saveCurrentThreadScroll(threadId = currentDraftThreadId()) {
@@ -1022,7 +1037,20 @@ function connect() {
 
 function handleSocketConnecting() {
   messageDetails.disconnect();
-  clearTimeout(reconnectThreadTimer);
+  if (state) {
+    preferredReconnectThreadId = state.currentThreadId || "";
+    preferredReconnectNewThread = !state.currentThreadId;
+  }
+  if (submissions.pending) submissions.markRecoverable("连接中断，发送结果未知", submissions.pending);
+  if (interruptRequest) interruptRequest.sentOnConnection = false;
+  clearPendingSettings();
+  finishEarlierMessagesLoad(false);
+  resetUnreadRequestState();
+  optimisticThreadId = null;
+  optimisticThreadContext = null;
+  reconnectOpeningThreadId = "";
+  reconnectOpenRequestId = "";
+  reconnectOpenConfirmed = false;
   awaitingSocketState = true;
   authoritativeState = null;
   // 保留最后一份已确认页面，连接校准只影响写操作，不得把已确认内容清空。
@@ -1044,10 +1072,19 @@ function handleSocketOpen() {
     reconnectOpeningThreadId = reconnectThreadId;
     reconnectOpenRequestId = createClientId();
     reconnectOpenConfirmed = false;
+    optimisticThreadId = reconnectThreadId;
+    optimisticThreadContext = {
+      requestId: reconnectOpenRequestId,
+      targetThreadId: reconnectThreadId,
+      previousThreadId: reconnectThreadId,
+      confirmed: false
+    };
     send({ type: "thread:open", threadId: reconnectThreadId, requestId: reconnectOpenRequestId });
-    reconnectThreadTimer = setTimeout(() => recoverFromStaleThread(reconnectThreadId), PASSIVE_OPERATION_TIMEOUT_MS);
   } else if (reconnectNewThread) {
-    send({ type: "thread:new" });
+    const requestId = createClientId();
+    optimisticThreadId = "";
+    optimisticThreadContext = { requestId, targetThreadId: null, previousThreadId: null, confirmed: false };
+    send({ type: "thread:new", requestId });
   }
 }
 
@@ -1079,6 +1116,8 @@ function handlePhonePayload(payload, { generation }) {
 
   switch (payload.type) {
     case "turn:interrupt:result":
+      if (!interruptRequest || String(payload.requestId || "") !== interruptRequest.requestId) return;
+      if (payload.ok) aboveComposer.rememberInterruptedPlanTurn(pendingInterruptPlanKey);
       clearPendingInterrupt();
       if (!payload.ok) toast(publicOperationErrorMessage(payload, "停止失败，可再次尝试"), { tone: "error" });
       return;
@@ -1097,6 +1136,7 @@ function handlePhonePayload(payload, { generation }) {
       if (!payload.ok) toast(publicOperationErrorMessage(payload, "压缩失败，请重试"), { tone: "error" });
       return;
     case "settings:update:result":
+      if (!pendingSettings || String(payload.requestId || "") !== pendingSettings.requestId) return;
       clearPendingSettings();
       if (!payload.ok) toast(publicOperationErrorMessage(payload, "设置更新失败，请重试"), { tone: "error" });
       return;
@@ -1115,6 +1155,7 @@ function handlePhonePayload(payload, { generation }) {
       handleThreadOperationResult(payload);
       return;
     case "thread:new:result":
+      settleOptimisticThreadOpen(payload);
       handleThreadOperationResult(payload);
       return;
     case "error":
@@ -1145,8 +1186,10 @@ function applyFullState(payload, generation) {
   let nextThreadId = rawNextThreadId;
   if (optimisticThreadId !== null) {
     if (String(rawNextThreadId || "") === String(optimisticThreadId || "")) {
-      optimisticThreadId = null;
-      optimisticThreadContext = null;
+      if (optimisticThreadContext?.confirmed) {
+        optimisticThreadId = null;
+        optimisticThreadContext = null;
+      }
     } else {
       nextThreadId = optimisticThreadId || "";
       state = { ...payload.state, currentThreadId: optimisticThreadId || null, messages: [] };
@@ -1175,23 +1218,37 @@ function applyFullState(payload, generation) {
 }
 
 function settleOptimisticThreadOpen(payload) {
-  if (optimisticThreadId === null || payload.ok) return;
+  if (!optimisticThreadContext || String(payload.requestId || "") !== optimisticThreadContext.requestId) return;
+  if (payload.ok) {
+    optimisticThreadContext.confirmed = true;
+    if (String(authoritativeState?.currentThreadId || "") === String(optimisticThreadId || "")) {
+      optimisticThreadId = null;
+      optimisticThreadContext = null;
+    }
+    updateComposerState();
+    return;
+  }
   const context = optimisticThreadContext;
   optimisticThreadId = null;
   optimisticThreadContext = null;
   if (context && state) {
     const target = context.targetThreadId || "";
     const previous = context.previousThreadId || "";
-    state = { ...state, currentThreadId: previous || null, messages: [] };
-    handleThreadChange(target, previous);
-    if (context.previousDraft) applyDraft(context.previousDraft, previous);
+    state = authoritativeState ? messageDetails.projectState(authoritativeState) : { ...state, currentThreadId: previous || null, messages: [] };
+    handleThreadChange(target, state.currentThreadId || "");
+    if (context.previousDraft && state.currentThreadId === previous) applyDraft(context.previousDraft, previous);
   }
-  toast(publicOperationErrorMessage(payload, "切换失败，已回到原会话"), { tone: "error" });
+  resetRenderCache();
+  scheduleRender();
+  updateComposerState();
+  toast(publicOperationErrorMessage(payload, "会话加载失败"), { tone: "error" });
 }
 
 function handleSocketClose() {
   messageDetails.disconnect();
   awaitingSocketState = true;
+  if (submissions.pending) submissions.markRecoverable("连接中断，发送结果未知", submissions.pending);
+  if (interruptRequest) interruptRequest.sentOnConnection = false;
   preferredReconnectThreadId = state ? state.currentThreadId || "" : preferredReconnectThreadId;
   preferredReconnectNewThread = Boolean(state && !state.currentThreadId);
   if (submissions.pending) submissions.markRecoverable("连接中断，发送结果未知", submissions.pending);
@@ -1254,6 +1311,10 @@ function applyStatePatch(patch) {
   if (result.status !== "applied") return false;
   authoritativeState = result.state;
   if (optimisticThreadId !== null && String(authoritativeState.currentThreadId || "") !== String(optimisticThreadId || "")) return true;
+  if (optimisticThreadContext?.confirmed) {
+    optimisticThreadId = null;
+    optimisticThreadContext = null;
+  }
   cacheCurrentThreadMessages();
   state = messageDetails.projectState(result.state);
   cacheCurrentThreadMessages();
@@ -1319,9 +1380,16 @@ async function restoreSubmissionDraftIfEmpty(submission) {
   const key = draftKey(submission.threadId);
   await draftStore.hydratePersistedDraftKey(key, -1);
   if (submission.accepted || key !== draftKey(submission.threadId)) return;
-  // A saved draft, including an empty one, belongs to the user. A request
-  // snapshot can only recover a missing draft; it cannot overwrite an edit.
-  if (draftByThread.has(key)) return;
+  // A different non-empty draft belongs to the user; an empty placeholder does not own this request.
+  const savedDraft = draftByThread.get(key);
+  if (savedDraft?.submissionRequestId === submission.payload.requestId
+    && !savedDraft.text && !savedDraft.images?.length && !savedDraft.annotations?.length) return;
+  if (savedDraft && (savedDraft.text || savedDraft.images?.length || savedDraft.annotations?.length)
+    && draftStore.draftContentPersistenceKey(savedDraft) !== draftStore.draftContentPersistenceKey({
+      text: submission.textSnapshot || "",
+      images: submission.imageSnapshot || [],
+      annotations: submission.annotationSnapshot || []
+    })) return;
   if (submissionBelongsToCurrentThread(submission) && !composerIsEmpty()) return;
   const draft = {
     text: String(submission.textSnapshot || ""),
@@ -1390,10 +1458,11 @@ function submissionMatchesCurrentDraft(submission) {
 function clearSubmittedDraftIfUnchanged(submission, acceptedThreadId) {
   // Submit already cleared the composer. A late receipt owns only a draft
   // restored by that request, never a newer draft in either visible thread.
-  const keys = new Set([draftKey(submission.threadId), draftKey(acceptedThreadId)]);
+  const keys = new Set([draftKey(submission.payload.threadId), draftKey(submission.threadId), draftKey(acceptedThreadId)]);
   for (const key of keys) {
     if (draftByThread.get(key)?.submissionRequestId !== submission.payload.requestId) continue;
-    const clearVisible = key === currentDraftKey() && submissionMatchesCurrentDraft(submission);
+    const clearVisible = key === currentDraftKey()
+      && submissionMatchesCurrentDraft({ ...submission, threadId: currentDraftThreadId() });
     deleteDraft(key);
     if (clearVisible) clearDraft();
   }
@@ -1417,7 +1486,6 @@ function recoverFromStaleThread(threadId) {
   reconnectOpeningThreadId = "";
   reconnectOpenRequestId = "";
   reconnectOpenConfirmed = false;
-  clearTimeout(reconnectThreadTimer);
   requestFullState();
   // 目标会话恢复失败时保持当前选择，交给用户明确选择下一步；
   // 自动打开任意其他会话会把写入目标和界面状态一起带偏。
@@ -1429,15 +1497,20 @@ function handleServerError(payload = {}) {
   const operation = String(payload.operation || "");
   const requestId = String(payload.requestId || "");
   let alreadyShown = false;
-  if (operation === "thread:open" && reconnectOpeningThreadId && (!requestId || requestId === reconnectOpenRequestId)) {
+  if (operation === "thread:open" && reconnectOpeningThreadId && requestId === reconnectOpenRequestId) {
     recoverFromStaleThread(reconnectOpeningThreadId);
+    settleOptimisticThreadOpen(payload);
     alreadyShown = true;
   }
   else if (operation === "messages:more" && pendingEarlierMessages && (!requestId || requestId === pendingEarlierMessages.requestId)) {
     finishEarlierMessagesLoad(false);
   }
-  else if (operation === "turn:interrupt" && interruptPending) clearPendingInterrupt();
-  else if (operation === "settings:update" && pendingSettings) clearPendingSettings();
+  else if ((operation === "thread:open" || operation === "thread:new") && requestId === optimisticThreadContext?.requestId) {
+    settleOptimisticThreadOpen(payload);
+    alreadyShown = true;
+  }
+  else if (operation === "turn:interrupt" && requestId === interruptRequest?.requestId) clearPendingInterrupt();
+  else if (operation === "settings:update" && requestId === pendingSettings?.requestId) clearPendingSettings();
   else if (operation === "threads:mark-all-read") {
     resetUnreadRequestState();
   }
@@ -1458,19 +1531,11 @@ function settleStateBoundOperations({ full = false, patch = null } = {}) {
   ) {
     finishEarlierMessagesLoad(true);
   }
-  if (interruptPending && !currentThreadIsRunning()) {
-    aboveComposer.rememberInterruptedPlanTurn(pendingInterruptPlanKey);
-    clearPendingInterrupt();
-  }
-  if (
-    pendingSettings
-    && state?.threadSettings?.model === pendingSettings.model
-    && state?.threadSettings?.effort === pendingSettings.effort
-  ) clearPendingSettings();
 
   // 如果回执丢失，只有服务端已经写入带真实 turnId 的 canonical userMessage
   // 才能结算提交；浏览器自己的草稿和消息数组不参与确认。
   submissions.settleFromAuthoritativeState();
+  resumePendingInterrupt();
 }
 
 function settleReconnectThreadOpen() {
@@ -1479,7 +1544,7 @@ function settleReconnectThreadOpen() {
   reconnectOpeningThreadId = "";
   reconnectOpenRequestId = "";
   reconnectOpenConfirmed = false;
-  clearTimeout(reconnectThreadTimer);
+  updateComposerState();
 }
 
 function requestEarlierMessages(button) {
@@ -1497,17 +1562,13 @@ function requestEarlierMessages(button) {
     threadId,
     revision: state?.threadRevision,
     omittedMessages: Math.max(0, Number(state?.sync?.omittedMessages || 0)),
-    button,
-    timer: null
+    button
   };
   pendingEarlierMessages = operation;
   if (!send({ type: "messages:more", requestId: operation.requestId, threadId, threadRevision: state?.threadRevision })) {
     finishEarlierMessagesLoad(false);
     return;
   }
-  operation.timer = setTimeout(() => {
-    if (pendingEarlierMessages === operation) finishEarlierMessagesLoad(false, "加载历史消息超时，请重试");
-  }, PASSIVE_OPERATION_TIMEOUT_MS);
 }
 
 function handleEarlierMessagesResult(payload) {
@@ -1517,16 +1578,12 @@ function handleEarlierMessagesResult(payload) {
     finishEarlierMessagesLoad(false, publicOperationErrorMessage(payload, "加载历史消息失败，请重试"));
     return;
   }
-  if (
-    state?.currentThreadId === operation.threadId
-    && Number(state?.sync?.omittedMessages || 0) < operation.omittedMessages
-  ) finishEarlierMessagesLoad(true);
+  finishEarlierMessagesLoad(true);
 }
 
 function finishEarlierMessagesLoad(success, message = "") {
   const operation = pendingEarlierMessages;
   if (!operation) return;
-  clearTimeout(operation.timer);
   pendingEarlierMessages = null;
   if (!success) {
     earlierMessagesScrollAnchor = null;
@@ -1540,33 +1597,53 @@ function finishEarlierMessagesLoad(success, message = "") {
 }
 
 function requestTurnInterrupt() {
-  if (interruptPending) return;
+  if (interruptPending || !isConversationReady()) return;
   interruptPending = true;
   pendingInterruptPlanKey = aboveComposer.planTurnKey(state?.currentThreadId || "", state?.activeTurnId || "");
   resetRenderCache();
   scheduleRender();
   updateComposerState();
-  const interruptRequestId = createClientId();
-  if (!send({ type: "turn:interrupt", requestId: interruptRequestId, threadId: state?.currentThreadId || "", threadRevision: state?.threadRevision })) {
-    clearPendingInterrupt();
-    return;
+  interruptRequest = {
+    requestId: createClientId(),
+    threadId: state?.currentThreadId || "",
+    expectedTurnId: state?.activeTurnId || "",
+    submissionRequestId: submissions.pending?.payload.requestId || "",
+    sentOnConnection: false
+  };
+  resumePendingInterrupt();
+  // 停止请求保持待回执身份，但按钮立即恢复常态；运行状态只来自服务端。
+}
+
+function resumePendingInterrupt() {
+  if (!interruptRequest || interruptRequest.sentOnConnection || !phoneConnection.isOpen() || awaitingSocketState) return;
+  if (!interruptRequest.threadId || authoritativeState?.currentThreadId !== interruptRequest.threadId
+    || state?.currentThreadId !== interruptRequest.threadId) return;
+
+  const targetTurnId = interruptRequest.expectedTurnId;
+  if (targetTurnId) {
+    const activeTurnId = String(state.activeTurnId || "");
+    const activeThreadId = String(state.activeTurnThreadId || state.currentThreadId || "");
+    const targetStillActive = state.busy && activeThreadId === interruptRequest.threadId && activeTurnId === targetTurnId;
+    const idle = !state.busy && !activeTurnId;
+    const anotherTurnActive = state.busy && activeTurnId && (activeThreadId !== interruptRequest.threadId || activeTurnId !== targetTurnId);
+    if (!targetStillActive && (idle || anotherTurnActive)) {
+      clearPendingInterrupt();
+      return;
+    }
   }
-  // 点击暂停必须立即反馈：服务器同样先置 busy=false，
-  // UI 立刻恢复可输入，不等回执在积压队列里排队；回执到达后再校准。
-  if (state) {
-    state = { ...state, busy: false, activeTurnId: null, activeTurnThreadId: null };
-    resetRenderCache();
-    scheduleRender();
-    settleStateBoundOperations({ patch: {} });
-  }
-  interruptTimer = setTimeout(() => {
-    clearPendingInterrupt();
-    toast("停止请求超时，可再次尝试", { tone: "error" });
-  }, PASSIVE_OPERATION_TIMEOUT_MS);
+
+  interruptRequest.sentOnConnection = send({
+    type: "turn:interrupt",
+    requestId: interruptRequest.requestId,
+    threadId: interruptRequest.threadId,
+    expectedTurnId: interruptRequest.expectedTurnId,
+    submissionRequestId: interruptRequest.submissionRequestId,
+    threadRevision: state.threadRevision
+  });
 }
 
 function clearPendingInterrupt() {
-  clearTimeout(interruptTimer);
+  interruptRequest = null;
   interruptPending = false;
   pendingInterruptPlanKey = "";
   resetRenderCache();
@@ -1575,16 +1652,17 @@ function clearPendingInterrupt() {
 }
 
 function requestSettingsUpdate(model, effort) {
-  if (awaitingSocketState || !phoneConnection.isOpen() || state?.codex?.status !== "connected") {
+  if (!isConversationReady()) {
     toast("连接恢复后才能更新设置", { tone: "error" });
     return;
   }
   if (state?.threadSettings?.model === model && state?.threadSettings?.effort === effort) return;
-  pendingSettings = { model, effort };
+  pendingSettings = { requestId: createClientId(), threadId: state?.currentThreadId || "", model, effort };
   composerControls.renderSettings();
   updateComposerState();
   if (!send({
     type: "settings:update",
+    requestId: pendingSettings.requestId,
     threadId: state?.currentThreadId || "",
     threadRevision: state?.threadRevision,
     model,
@@ -1593,14 +1671,9 @@ function requestSettingsUpdate(model, effort) {
     clearPendingSettings();
     return;
   }
-  settingsTimer = setTimeout(() => {
-    clearPendingSettings();
-    toast("设置更新超时，请重试", { tone: "error" });
-  }, PASSIVE_OPERATION_TIMEOUT_MS);
 }
 
 function clearPendingSettings() {
-  clearTimeout(settingsTimer);
   pendingSettings = null;
   composerControls.renderSettings();
   updateComposerState();
@@ -1653,8 +1726,8 @@ function render() {
 }
 
 function submitThreadCompact() {
-  if (!phoneConnection.isOpen()) return;
-  if (!send({ type: "thread:compact", requestId: createClientId() })) return;
+  if (!isConversationReady()) return;
+  if (!send({ type: "thread:compact", requestId: createClientId(), threadId: state?.currentThreadId || "", threadRevision: state?.threadRevision })) return;
   composerControls.closeContextPanel();
 }
 
@@ -2002,7 +2075,7 @@ function composerInputMaxHeight() {
 }
 
 function updateComposerState() {
-  const connected = !awaitingSocketState && state?.codex?.status === "connected" && phoneConnection.isOpen();
+  const connected = isConversationReady();
   const hasText = Boolean(elements.promptInput.value.trim());
   // 右上角三点菜单：没有当前会话（新会话/未连接）时不显示。
   elements.threadMenuBtn.hidden = !Boolean(state?.currentThreadId);
@@ -2012,11 +2085,11 @@ function updateComposerState() {
   const submitting = Boolean(submissions.pending);
   const readingImages = pendingImageReads > 0;
   const editing = messageEditor.active;
-  const stopMode = Boolean(!submitting && !interruptPending && running && !hasContent);
-  elements.sendBtn.disabled = submitting || readingImages || pendingSettings || interruptPending || !connected || (!hasContent && !running);
+  const stopMode = Boolean((running || submitting) && !hasContent);
+  elements.sendBtn.disabled = (submitting && !stopMode) || readingImages || pendingSettings || interruptPending || !connected || (!hasContent && !running && !submitting);
   elements.sendBtn.classList.toggle("isStop", stopMode);
-  elements.sendBtn.classList.toggle("isSending", readingImages || interruptPending);
-  elements.sendBtn.setAttribute("aria-label", readingImages ? "正在读取图片" : interruptPending ? "正在停止" : submitting ? "已发送" : stopMode ? "停止生成" : "发送");
+  elements.sendBtn.classList.toggle("isSending", readingImages);
+  elements.sendBtn.setAttribute("aria-label", readingImages ? "正在读取图片" : stopMode ? "停止生成" : submitting ? "正在发送" : "发送");
   elements.promptInput.readOnly = submitting || (awaitingSocketState && !state);
   elements.uploadBtn.disabled = editing || submitting || readingImages || !connected;
   elements.imageInput.disabled = editing || submitting || readingImages || !connected;
@@ -2041,7 +2114,7 @@ function updateComposerState() {
   }
   elements.composer.classList.toggle("hasText", hasContent);
   elements.composer.classList.toggle("isStopMode", stopMode);
-  elements.composer.classList.toggle("isSending", readingImages || interruptPending);
+  elements.composer.classList.toggle("isSending", readingImages);
   elements.composer.classList.toggle("isReadingAttachments", readingImages);
   elements.attachmentTray.classList.toggle("show", hasImages);
   annotationUI.updateControls();
@@ -2175,6 +2248,11 @@ function saveTokenAndConnect() {
 
 function isPhoneConnected() {
   return (catalog || state)?.codex?.status === "connected" && phoneConnection.isOpen();
+}
+
+function isConversationReady() {
+  return !awaitingSocketState && !optimisticThreadContext && !reconnectOpeningThreadId
+    && state?.codex?.status === "connected" && phoneConnection.isOpen();
 }
 
 function updateOperationControls() {

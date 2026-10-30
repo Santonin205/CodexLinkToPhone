@@ -16,7 +16,7 @@ internal sealed class DesktopIpc(CancellationToken cancellation) : IDisposable
     private bool closed;
     public Action<JsonNode> Snapshot { get; set; } = _ => { };
     public Action Disconnected { get; set; } = () => { };
-    private Task Connect() => pipe?.IsConnected == true ? Task.CompletedTask : connecting ??= ConnectCore();
+    private Task Connect() => connecting ?? (pipe?.IsConnected == true ? Task.CompletedTask : connecting = ConnectCore());
     private async Task ConnectCore()
     {
         await Task.Yield();
@@ -32,6 +32,7 @@ internal sealed class DesktopIpc(CancellationToken cancellation) : IDisposable
             clientId = response.G("result").S("clientId");
             foreach (var (id, entry) in followed) Following(id, entry.Owner);
         }
+        catch { pipe?.Dispose(); throw; }
         finally { connecting = null; }
     }
     private async Task Send(JsonNode value)
@@ -165,7 +166,16 @@ internal sealed class DesktopIpc(CancellationToken cancellation) : IDisposable
     }
     public async Task<JsonNode> Request(string method, JsonObject args, string owner)
     {
-        string tid = args.S("threadId"); var snapshot = await Read(tid, owner);
+        string tid = args.S("threadId");
+        if (method == "turn/interrupt")
+        {
+            // 中断已有明确身份，不依赖整段会话快照先到达。
+            await Connect();
+            var interrupted = await Raw("thread-follower-interrupt-turn", J.O(("conversationId", tid), ("mode", "user-stop"), ("expectedTurnId", args.G("turnId"))), owner, true);
+            if (interrupted.S("resultType") != "success") throw new BridgeException(interrupted.S("error", "桌面停止失败"), "desktop_submission_failed", interrupted.S("error") is not ("no-client-found" or "request-version-mismatch"));
+            return new JsonObject();
+        }
+        var snapshot = await Read(tid, owner);
         if (method is "thread/read" or "thread/resume") return snapshot;
         string ipc; JsonObject input;
         if (method == "turn/start") { ipc = "thread-follower-start-turn"; input = J.O(("conversationId", tid), ("turnStart", J.O(("request", args), ("context", J.O(("inheritThreadSettings", true)))))); }
@@ -176,11 +186,9 @@ internal sealed class DesktopIpc(CancellationToken cancellation) : IDisposable
             input = J.O(("conversationId", tid), ("input", args.G("input")), ("clientUserMessageId", args.G("clientUserMessageId")), ("attachments", new JsonArray()), ("restoreMessage", J.O(("text", string.Join('\n', args.Arr("input").Where(x => x.S("type") == "text").Select(x => x.S("text")))), ("cwd", snapshot.G("cwd")), ("context", J.O(("workspaceRoots", J.Strings(snapshot.S("cwd") == "" ? [] : [snapshot.S("cwd")])))))));
             if (args.G("serviceTier") is not null) input.Set("serviceTier", args.G("serviceTier")); if (args.G("additionalContext") is not null) input.Set("additionalContext", args.G("additionalContext"));
         }
-        else if (method == "turn/interrupt") { ipc = "thread-follower-interrupt-turn"; input = J.O(("conversationId", tid), ("mode", "user-stop"), ("expectedTurnId", args.G("turnId"))); }
         else throw new BridgeException("桌面协作不支持 " + method);
         var response = await Raw(ipc, input, owner, true);
         if (response.S("resultType") != "success") throw new BridgeException(response.S("error", "桌面提交失败"), "desktop_submission_failed", response.S("error") is not ("no-client-found" or "request-version-mismatch"));
-        if (method == "turn/interrupt") return new JsonObject();
         var result = response.G("result").G("result");
         if ((method == "turn/start" ? result.G("turn").S("id") : result.S("turnId")) == "") throw new BridgeException("桌面提交回执不完整，正在核对结果", "desktop_submission_unconfirmed", true);
         return result!;

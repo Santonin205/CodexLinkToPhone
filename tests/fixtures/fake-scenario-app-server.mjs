@@ -288,15 +288,25 @@ async function handleLine(line) {
     return;
   }
 
-  if (message.method === "thread/revert") {
+  if (message.method === "thread/revert" || message.method === "thread/rollback") {
     const threadId = String(message.params?.threadId || "");
     const thread = threads.get(threadId);
     if (!thread) {
       respondError(message.id, `thread not found: ${threadId}`, -32001);
       return;
     }
+    const reverting = message.method === "thread/revert";
+    if (reverting !== (thread.historyMode === "paginated")) {
+      respondError(message.id, reverting ? "thread/revert only supports paginated threads" : "thread/rollback does not support paginated threads", -32600);
+      return;
+    }
     const beforeTurnId = String(message.params?.beforeTurnId || "");
-    const boundaryIndex = thread.turns.findIndex((turn) => String(turn?.id || "") === beforeTurnId);
+    const numTurns = message.params?.numTurns;
+    if (!reverting && (!Number.isInteger(numTurns) || numTurns < 1 || numTurns > thread.turns.length)) {
+      respondError(message.id, "invalid rollback turn count", -32600);
+      return;
+    }
+    const boundaryIndex = reverting ? thread.turns.findIndex((turn) => String(turn?.id || "") === beforeTurnId) : thread.turns.length - numTurns;
     if (boundaryIndex < 0) {
       respondError(message.id, `turn not found: ${beforeTurnId}`, -32001);
       return;
@@ -305,8 +315,10 @@ async function handleLine(line) {
     thread.status = { type: "idle" };
     thread.updatedAt = toEpochSeconds(Date.now());
     thread.recencyAt = thread.updatedAt;
-    respond(message.id, { thread: { ...clone(thread), turns: [] }, turnsBackwardsCursor: null, itemsBackwardsCursor: null });
-    notify("thread/reverted", { threadId });
+    respond(message.id, reverting
+      ? { thread: { ...clone(thread), turns: [] }, turnsBackwardsCursor: null, itemsBackwardsCursor: null }
+      : { thread: clone(thread) });
+    if (reverting) notify("thread/reverted", { threadId });
     return;
   }
 
@@ -396,7 +408,7 @@ async function handleLine(line) {
       respondError(message.id, "模拟电脑端停止后发送失败");
       return;
     }
-    if (!message.params?.outputSchema && text.includes("断线重发只发送一次")) await delay(350);
+    if (!message.params?.outputSchema && text.includes("断线重发只发送一次")) await delay(3000);
     const threadId = message.params?.threadId;
     if (requireResumeBeforeTurn && !resumedThreadIds.has(threadId)) {
       respondError(message.id, `thread not found: ${threadId}`, -32001);
@@ -1414,6 +1426,10 @@ async function handleLine(line) {
     const threadId = String(message.params?.threadId || "thread-edit-history");
     const oldText = String(message.params?.oldText || "修改前文字");
     const thread = createPhoneThread(threadId);
+    if (Object.hasOwn(message.params, "historyMode")) {
+      if (message.params.historyMode === null) delete thread.historyMode;
+      else thread.historyMode = message.params.historyMode;
+    }
     thread.name = "消息编辑回归";
     const firstTurn = createPhoneTurn(
       thread,
@@ -1535,7 +1551,7 @@ async function handleLine(line) {
         items: [
           { id: "item-900", type: "userMessage", clientId: "snapshot-alias-user-client", content: [{ type: "text", text: "快照重复问题", text_elements: [] }] },
           { id: "item-902", type: "fileChange", status: "completed", changes: [{ path: "src/alias.js", kind: { type: "update", move_path: null }, diff: "@@ -1 +1 @@\n-old\n+new" }] },
-          { id: "item-901", type: "agentMessage", text: "快照重复回复", phase: "final_answer", memoryCitation: null }
+          { id: "canonical-alias-assistant", type: "agentMessage", text: "快照重复回复", phase: "final_answer", memoryCitation: null }
         ]
       },
       {
@@ -1548,27 +1564,13 @@ async function handleLine(line) {
         itemsView: "full",
         items: [
           { id: "item-903", type: "userMessage", clientId: null, content: [{ type: "text", text: "后续问题", text_elements: [] }] },
-          { id: "item-904", type: "agentMessage", text: "后续回复", phase: "final_answer", memoryCitation: null }
+          { id: "canonical-newer-assistant", type: "agentMessage", text: "后续回复", phase: "final_answer", memoryCitation: null }
         ]
       }
     ];
     thread.createdAt = now - 30;
     thread.updatedAt = now - 5;
     thread.recencyAt = now - 5;
-    thread.path = path.join(path.dirname(logFile), "snapshot-alias-rollout.jsonl");
-    const durable = [{ type: "session_meta", payload: { id: threadId } }];
-    for (const [turnId, id, text] of [
-      [oldTurnId, "canonical-alias-assistant", "快照重复回复"],
-      [newerTurnId, "canonical-newer-assistant", "后续回复"]
-    ]) {
-      durable.push(
-        { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
-        { type: "event_msg", payload: { type: "agent_message", message: text, phase: "final_answer" } },
-        { type: "response_item", payload: { type: "message", id, role: "assistant", phase: "final_answer", content: [{ type: "output_text", text }] } },
-        { type: "event_msg", payload: { type: "task_complete", turn_id: turnId } }
-      );
-    }
-    await fs.writeFile(thread.path, durable.map(row => JSON.stringify(row)).join("\n") + "\n", "utf8");
     threads.set(thread.id, thread);
     notify("thread/started", { thread: threadSummary(thread) });
     notify("item/completed", {

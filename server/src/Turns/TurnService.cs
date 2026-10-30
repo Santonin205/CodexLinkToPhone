@@ -6,7 +6,9 @@ internal sealed partial class BridgeRuntime
 {
     private void StartTurn(string tid, string turn, long start = 0)
     {
-        if (tid == "" || Messages.TurnCompleted(tid, turn) || Messages.RolledBack.Contains((tid, turn))) return; var r = Runtime(tid);
+        if (tid == "" || turn == "" || Messages.TurnCompleted(tid, turn) || Messages.RolledBack.Contains((tid, turn))) return; var r = Runtime(tid);
+        long turnStart = start > 0 ? start : J.UuidTime(turn);
+        if (r.Busy && r.Turn != turn && turnStart > 0 && r.Started > turnStart) return;
         if (turn != "" && r.Turn != turn && !(r.Busy && r.Turn == "" && r.Started > 0)) { r.ReplyStarted = 0; r.Started = start > 0 ? start : J.UuidTime(turn) is > 0 and var stamp ? stamp : J.Now; }
         r.LastTiming = null;
         if (turn != "") r.Turn = turn; if (r.Started == 0) r.Started = start > 0 ? start : J.Now; r.Busy = true; r.Revision++; SetStatus(tid, "running");
@@ -19,10 +21,10 @@ internal sealed partial class BridgeRuntime
     }
     private void FinishTurn(string tid, string turn = "", long started = 0, long completed = 0, bool recover = true)
     {
-        if (!Track(tid)) return; var r = Runtime(tid); if (turn == "") turn = r.Turn;
-        if (turn == "") turn = Messages.ForThread(tid).LastOrDefault() is { } latest ? MessageOrder.Turn(latest) : "";
-        if (completed == 0) completed = J.Now; if (started == 0) started = r.Started;
-        RememberTiming(tid, turn, started, completed, r.ReplyStarted);
+        if (!Track(tid) || turn == "") return; var r = Runtime(tid);
+        bool ownsRuntime = r.Turn == turn || !r.Busy && r.Turn == "";
+        if (completed == 0) completed = J.Now; if (started == 0) started = r.Turn == turn ? r.Started : J.UuidTime(turn);
+        RememberTiming(tid, turn, started, completed, r.Turn == turn ? r.ReplyStarted : 0);
         Messages.CompleteTurn(tid, turn);
         foreach (var m in Messages.Values.Where(m => MessageOrder.Thread(m) == tid && MessageOrder.Turn(m) == turn && m.S("kind") != "plan").ToArray())
         {
@@ -34,7 +36,7 @@ internal sealed partial class BridgeRuntime
         }
         if (turn != "") DiscardPlan(tid, turn);
         CompleteDiff(tid, turn, started, completed);
-        if (r.Turn != "" && turn != "" && r.Turn != turn) { Broadcast(); return; }
+        if (!ownsRuntime) { Broadcast(); return; }
         bool hadRun = r.Busy || r.Turn != "";
         localCreation.Remove(tid);
         r.Busy = false; r.Turn = ""; r.Started = 0; r.ReplyStarted = 0; r.Revision++; r.LastTiming = r.Timings.GetValueOrDefault(turn)?.Obj(); SetStatus(tid, "idle");
@@ -84,16 +86,58 @@ internal sealed partial class BridgeRuntime
         Messages.Upsert(J.O(("id", tid + ":" + turn + ":turn-diff"), ("role", "assistant"), ("kind", "turn_diff"), ("streaming", false), ("text", changes.Count + " 个文件已更改"), ("unifiedDiff", diff),
             ("meta", J.O(("changes", changes), ("state", "completed"), ("display", "completed_card"), ("source", diff != "" ? "turnDiff" : "fileChange"), ("threadId", tid), ("turnId", turn), ("turnStartedAt", started > 0 ? started : null), ("turnCompletedAt", completed > 0 ? completed : null), ("turnOrderAt", J.UuidTime(turn) is > 0 and var stamp ? stamp : started))), ("createdAt", created)));
     }
-    private void Revert(string tid, string before, JsonNode? retained = null)
+    private readonly Dictionary<string, (string Before, long Generation, Task Work)> revertingThreads = [];
+    private readonly Dictionary<string, long> historyRevertedAt = [];
+    private Task ReconcileDesktopRevert(string tid, string before)
     {
+        if (revertingThreads.TryGetValue(tid, out var pending) && pending.Before == before) return pending.Work;
+        // 回退改变历史拓扑，立即使回退前的分页与恢复请求失效。
+        long generation = threadGenerations.GetValueOrDefault(tid) + 1;
+        threadGenerations[tid] = generation;
+        historyRevertedAt[tid] = J.Now;
+        historyPlans[tid] = historyPlans.GetValueOrDefault(tid) + 1;
+        historyCursor.Remove(tid); historyRead.Remove(tid); hydratedThreads.Remove(tid);
+        var knownTurns = Messages.ForThread(tid).Select(MessageOrder.Turn).Where(x => x != "").ToHashSet();
+        long runtimeRevision = Runtime(tid).Revision;
+        var work = ReconcileDesktopRevertCore(tid, before, generation, knownTurns, runtimeRevision);
+        revertingThreads[tid] = (before, generation, work); return work;
+    }
+    private async Task ReconcileDesktopRevertCore(string tid, string before, long generation, HashSet<string> knownTurns, long runtimeRevision)
+    {
+        await Task.Yield();
+        try
+        {
+            // paginated revert 的 turns 可以为空；完整保留集合由原生历史接口读取。
+            var response = await ReadThreadFull(tid);
+            if (threadGenerations.GetValueOrDefault(tid) != generation) return;
+            Revert(tid, before, response.G("thread"), knownTurns, runtimeRevision);
+            hydratedThreads.Add(tid);
+        }
+        finally
+        {
+            if (revertingThreads.TryGetValue(tid, out var current) && current.Generation == generation) revertingThreads.Remove(tid);
+        }
+    }
+    private void Revert(string tid, string before, JsonNode? retained = null, HashSet<string>? knownTurns = null, long runtimeRevision = long.MaxValue)
+    {
+        if (knownTurns is null)
+        {
+            historyRevertedAt[tid] = J.Now;
+            threadGenerations[tid] = threadGenerations.GetValueOrDefault(tid) + 1;
+            historyPlans[tid] = historyPlans.GetValueOrDefault(tid) + 1;
+            historyCursor.Remove(tid); historyRead.Remove(tid); hydratedThreads.Remove(tid);
+        }
         var ordered = Messages.ForThread(tid); var turns = ordered.Select(MessageOrder.Turn).Where(x => x != "").Distinct().ToArray(); int index = Array.IndexOf(turns, before);
-        var removed = index >= 0 ? turns[index..].ToHashSet() : new HashSet<string> { before };
-        if (retained is not null) { var kept = retained.Arr("turns").Select(x => x.S("id")).ToHashSet(); foreach (string t in turns) if (!kept.Contains(t)) removed.Add(t); }
+        var removed = index >= 0 ? turns[index..].ToHashSet() : before != "" ? new HashSet<string> { before } : new HashSet<string>();
+        if (retained is not null) { var kept = retained.Arr("turns").Select(x => x.S("id")).ToHashSet(); foreach (string t in turns) if (!kept.Contains(t) && (knownTurns is null || knownTurns.Contains(t))) removed.Add(t); }
+        if (knownTurns is not null) removed.IntersectWith(knownTurns.Append(before));
         foreach (string turn in removed) { Messages.RolledBack.Add((tid, turn)); Runtime(tid).Timings.Remove(turn); Messages.DiscardedPlans.Remove((tid, turn)); }
         Messages.RemoveWhere(m => MessageOrder.Thread(m) == tid && removed.Contains(MessageOrder.Turn(m)));
         RemoveAcceptedUserMessages(m => MessageOrder.Thread(m) == tid && removed.Contains(MessageOrder.Turn(m)));
-        var r = Runtime(tid); r.Busy = false; r.Turn = ""; r.Started = 0; r.ReplyStarted = 0; r.Revision++; r.LastTiming = null; SetStatus(tid, "idle"); Unread.Remove(tid);
-        if (retained is not null) Hydrate(retained, Messages.Revision, r.Revision); PersistOperations(); Broadcast();
+        var r = Runtime(tid);
+        bool preserveRuntime = r.Revision > runtimeRevision && !removed.Contains(r.Turn);
+        if (!preserveRuntime) { r.Busy = false; r.Turn = ""; r.Started = 0; r.ReplyStarted = 0; r.Revision++; r.LastTiming = null; SetStatus(tid, "idle"); Unread.Remove(tid); }
+        if (retained is not null) Hydrate(retained, Messages.Revision, preserveRuntime ? runtimeRevision : r.Revision, skipRuntime: preserveRuntime); PersistOperations(); Broadcast();
     }
     private void PersistUnread() => PersistState();
 }

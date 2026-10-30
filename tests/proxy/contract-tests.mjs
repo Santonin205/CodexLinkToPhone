@@ -200,6 +200,26 @@ await check('large control response is delivered once while a turn is running', 
   } finally { await proxy.close(); }
 });
 
+await check('same pending phone submission is forwarded once and reuses its upstream receipt', async () => {
+  const proxy = await start({ CODEX_PROXY_CONTROL_REQUEST_TIMEOUT_MS: '5000' });
+  try {
+    await proxy.parent('initialize'); const peer = await proxy.connect();
+    const params = { threadId: 'retry-thread', clientUserMessageId: 'retry-message', delayMs: 6500,
+      input: [{ type: 'text', text: 'same request' }] };
+    peer.ws.send(JSON.stringify({ id: 'first-attempt', method: 'turn/start', params }));
+    await waitFor(() => proxy.lines.some(line => line.method === 'test/submission-received'));
+    assert.equal((await waitFor(() => peer.messages.find(message => message.id === 'first-attempt'))).error.code, -32098);
+    await delay(120);
+    peer.ws.send(JSON.stringify({ id: 'retry-attempt', method: 'turn/start', params }));
+    const retried = await waitFor(() => peer.messages.find(message => message.id === 'retry-attempt'), 3000);
+    assert.deepEqual(retried.result, { accepted: true });
+    assert.equal(proxy.lines.filter(line => line.method === 'test/submission-received' && line.params.clientUserMessageId === params.clientUserMessageId).length, 1);
+    peer.ws.send(JSON.stringify({ id: 'completed-retry', method: 'turn/start', params }));
+    assert.deepEqual((await waitFor(() => peer.messages.find(message => message.id === 'completed-retry'))).result, { accepted: true });
+    assert.equal(proxy.lines.filter(line => line.method === 'test/submission-received' && line.params.clientUserMessageId === params.clientUserMessageId).length, 1);
+  } finally { await proxy.close(); }
+});
+
 await check('heartbeat detects an unresponsive control client while desktop continues', async () => {
   const proxy = await start();
   try {

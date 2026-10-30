@@ -15,11 +15,7 @@ internal sealed partial class BridgeRuntime
                 string tid = state.S("currentThreadId");
                 if (Track(tid) && CurrentThread == "") SetCurrent(tid);
                 if (snapshot.S("id") != "") Hydrate(snapshot!, Messages.Revision, 0);
-                if (Track(tid))
-                {
-                    var r = Runtime(tid); if (state.B("busy")) StartTurn(tid, state.S("activeTurnId"), J.Epoch(state.G("activeTurnStartedAt")));
-                    r.ReplyStarted = J.Epoch(state.G("activeTurnReplyStartedAt")); if (state.G("lastTurnTiming") is JsonObject timing) r.LastTiming = timing.Obj();
-                }
+                // hello 只负责实例与会话发现；运行态由后续有序事件和权威轮次读取恢复。
                 Broadcast(); return;
             }
             if (type is "history-replayed" or "history-gap")
@@ -29,17 +25,28 @@ internal sealed partial class BridgeRuntime
             }
             if (type == "stdio-response")
             {
+                if (envelope.G("error") is not null) return;
                 string method = envelope.S("method"); var result = envelope.G("result"); var thread = result.G("thread"); string tid = thread.S("id");
                 if (tid != "" && Internal(thread)) { internalThreads.Add(tid); return; }
                 if (tid != "" && SubAgent(thread)) { subAgents.Add(tid); return; }
                 if (method is "thread/start" or "thread/resume" or "thread/read")
                 {
+                    // 桌面读取带有请求起始时间，回退前启动的读取不能重建已撤销历史。
+                    if (method != "thread/start" && (revertingThreads.ContainsKey(tid) ||
+                        envelope.N("requestStartedAt") > 0 && envelope.N("requestStartedAt") < historyRevertedAt.GetValueOrDefault(tid))) return;
                     if (tid == "") return; Remember(thread); ApplySettings(result, tid);
                     if (method != "thread/read" || CurrentThread == "") SetCurrent(tid);
                     if (method != "thread/read") Router.Ready.Add(tid);
                     HydrateResponse(result!, 0, 0); Broadcast(); return;
                 }
-                if (method == "thread/revert") { string target = tid != "" ? tid : envelope.G("requestParams").S("threadId"); string before = envelope.G("requestParams").S("beforeTurnId"); if (target != "" && before != "") Revert(target, before); return; }
+                if (method == "thread/revert") { string target = tid != "" ? tid : envelope.G("requestParams").S("threadId"); string before = envelope.G("requestParams").S("beforeTurnId"); if (target != "" && before != "") EventLoop.Observe(ReconcileDesktopRevert(target, before)); return; }
+                if (method == "thread/rollback")
+                {
+                    // Unlike revert, rollback returns the complete retained
+                    // history. Reconcile identities, never count UI messages.
+                    if (tid != "" && thread.G("turns") is JsonArray) { Revert(tid, "", thread); SetCurrent(tid); }
+                    return;
+                }
                 if (method == "thread/list") { foreach (var t in result.Arr("data")) Remember(t); Broadcast(); }
                 return;
             }
@@ -59,9 +66,9 @@ internal sealed partial class BridgeRuntime
         {
             Remember(p.G("thread")); if (Track(tid) && CurrentThread == "" && !Clients.Any(c => c.PendingOptions is not null)) SetCurrent(tid); Broadcast(); return;
         }
-        if (method == "proxy/threadReverted") { Revert(tid, p.S("beforeTurnId")); SetCurrent(tid); return; }
+        if (method == "proxy/threadReverted") { EventLoop.Observe(ReconcileDesktopRevert(tid, p.S("beforeTurnId"))); SetCurrent(tid); return; }
         if (!Track(tid)) return;
-        var r = Runtime(tid); string turn = p.S("turnId", r.Turn);
+        var r = Runtime(tid); string turn = p.S("turnId", p.G("turn").S("id"));
         p["turnId"] = turn;
         switch (method)
         {
@@ -81,8 +88,8 @@ internal sealed partial class BridgeRuntime
                 var steps = MessageNormalizer.PlanSteps(p.G("plan")); var planMeta = J.Merge(p, J.O(("plan", steps), ("turnId", turn), ("turnStartedAt", r.Started)));
                 Messages.Upsert(J.O(("id", turn + ":plan"), ("role", "assistant"), ("kind", "plan"), ("text", MessageNormalizer.PlanText(p.S("explanation"), steps)), ("streaming", true), ("meta", planMeta), ("createdAt", J.Now))); break;
             case "item/agentMessage/delta":
-                if (r.ReplyStarted == 0) { r.ReplyStarted = J.Now; r.Revision++; Broadcast(); }
-                p["turnStartedAt"] = r.Started; p["turnId"] = turn;
+                if (r.Turn == turn && r.ReplyStarted == 0) { r.ReplyStarted = J.Now; r.Revision++; Broadcast(); }
+                p["turnStartedAt"] = r.Turn == turn ? r.Started : J.UuidTime(turn); p["turnId"] = turn;
                 var message = Messages.Delta(p.S("itemId"), "assistant", p.S("delta"), p);
                 if (message is not null) foreach (var client in Clients) client.Publish(message); return;
             case "item/plan/delta": Messages.Delta(turn != "" ? turn + ":plan" : p.S("itemId"), "plan", p.S("delta"), p); break;
@@ -98,16 +105,18 @@ internal sealed partial class BridgeRuntime
                 if (item is not null)
                 {
                     var stored = Messages.Upsert(item);
-                    if (stored is not null && PhoneSession.AssistantText(stored)) { if (r.ReplyStarted == 0) r.ReplyStarted = J.Now; if (done) foreach (var client in Clients) client.Complete(stored, r.Busy && r.Turn == turn); }
+                    if (stored is not null && PhoneSession.AssistantText(stored)) { if (r.Turn == turn && r.ReplyStarted == 0) r.ReplyStarted = J.Now; if (done) foreach (var client in Clients) client.Complete(stored, r.Busy && r.Turn == turn); }
                     Broadcast(item.S("role") == "user");
                 }
                 return;
             case "thread/status/changed":
                 string status = Status(p.G("status"));
-                if (status == "running") StartTurn(tid, r.Turn, r.Started);
-                else if (status == "not_loaded") { Router.Ready.Remove(tid); SetStatus(tid, status); }
-                else if (r.Busy || r.Turn != "") FinishTurn(tid, r.Turn, recover: !p.B("proxyEventReplay")); else SetStatus(tid, status); break;
-            case "error": if (p.G("willRetry")?.ToString() == "false") { FinishTurn(tid, turn); SetStatus(tid, "error"); } Console.Error.WriteLine(p.G("error").S("message", "Codex 返回错误")); break;
+                // 线程可用性与轮次生命周期是独立状态，只有明确的轮次终态才能结束轮次。
+                if (status == "not_loaded") Router.Ready.Remove(tid);
+                SetStatus(tid, r.Busy ? "running" : status);
+                if (status == "running" && r.Turn == "" && !p.B("proxyEventReplay")) EventLoop.Observe(RefreshActiveTurn(tid));
+                break;
+            case "error": Console.Error.WriteLine(p.G("error").S("message", "Codex 返回错误")); break;
         }
         Broadcast();
     }

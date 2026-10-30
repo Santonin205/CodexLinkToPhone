@@ -112,7 +112,7 @@ internal sealed class ProxyConnection(JsonObject state, CancellationToken cancel
         Event(this, message, replay);
     }
     private static bool Replayable(JsonNode message) => message.S("type") is "notification" or "stdio-request" or "stdio-response" or "server-request";
-    public static bool IsWrite(string method) => method is "thread/start" or "thread/revert" or "turn/start" or "turn/steer";
+    public static bool IsWrite(string method) => method is "thread/start" or "thread/revert" or "thread/rollback" or "turn/start" or "turn/steer";
     public async Task<JsonNode> Request(string method, JsonNode? args, int timeoutMs = 60000, bool select = false)
     {
         if (!Connected) throw new BridgeException("VSCode Codex 代理尚未连接", "proxy_unavailable");

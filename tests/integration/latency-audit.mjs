@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import readline from "node:readline";
 import assert from "node:assert/strict";
-import { chromium } from "@playwright/test";
+import { chromium } from "../fixtures/playwright.mjs";
 import { WebSocket as NodeWebSocket } from "ws";
 import { createPhoneReceiver } from "../../public/transport/phone-receiver.js";
 

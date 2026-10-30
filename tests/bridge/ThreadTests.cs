@@ -26,23 +26,16 @@ internal sealed partial class BridgeRuntime
             b.HydrateResponse(T.Obj("{\"thread\":{\"id\":\"a\"},\"initialTurnsPage\":{\"data\":[],\"nextCursor\":null}}")); T.Is(!b.historyCursor.ContainsKey("a") && !b.historyRead.Contains("a"));
             b.HydrateResponse(T.Obj("{\"thread\":{\"id\":\"a\",\"turns\":[{\"id\":\"one\",\"itemsView\":\"summary\"}]}}")); T.Is(b.historyRead.Contains("a"));
         });
-        T.Add("thread-history/pending-identity-keeps-cursor-and-recovers-without-open-failure", async f => {
-            var b = f.Bridge; string path = Path.Combine(f.Directory, "pending-rollout.jsonl");
-            JsonObject Row(string type, JsonObject payload) => J.O(("type", type), ("payload", payload));
-            var rows = new[] { Row("session_meta", J.O(("id", "a"))),
-                Row("event_msg", J.O(("type", "task_started"), ("turn_id", "one"))),
-                Row("event_msg", J.O(("type", "agent_message"), ("message", "item-1"))) };
-            File.WriteAllText(path, string.Join('\n', rows.Select(x => x.Wire())) + "\n", new System.Text.UTF8Encoding(false));
-            var response = History("item-1"); response.G("thread")!["path"] = path;
-            T.Is(!b.HydrateResponse(response, authoritative: true));
-            T.Is(b.historyRead.Contains("a")); T.Is(!b.hydratedThreads.Contains("a")); T.Equal(b.Messages.ForThread("a").Count, 0);
-            var peer = f.Peer("one", "a"); peer.Handler = m => Task.FromResult<JsonNode>(m.S("method") == "thread/read" ? response : Page("item-1"));
-            b.historyCursor["a"] = "pending-page"; b.historyRetryAt.Remove("a"); await b.LoadHistory("a");
-            T.Equal(b.historyCursor["a"], "pending-page"); T.Equal(peer.Calls.Count, 1);
-            File.AppendAllText(path, Row("response_item", J.O(("type", "message"), ("role", "assistant"), ("id", "original"))).Wire() + "\n", new System.Text.UTF8Encoding(false));
-            b.historyRetryAt.Remove("a"); await b.LoadHistory("a");
-            T.Is(!b.historyCursor.ContainsKey("a") && !b.historyRead.Contains("a"));
-            T.Equal(b.Messages.ForThread("a").Single().G("meta").S("sourceItemId"), "original");
+        T.Add("thread-history/native-identity-loads-without-rollout-and-keeps-cursors", async f => {
+            var b = f.Bridge; var response = History("item-1");
+            response.G("thread")!["path"] = Path.Combine(f.Directory, "missing-rollout.jsonl");
+            T.Is(b.HydrateResponse(response, authoritative: true));
+            T.Is(!b.historyRead.Contains("a")); T.Is(b.hydratedThreads.Contains("a"));
+            T.Equal(b.Messages.ForThread("a").Single().G("meta").S("sourceItemId"), "item-1");
+            var peer = f.Peer("one", "a"); peer.Handler = m => Task.FromResult<JsonNode>(Page("item-1"));
+            b.historyCursor["a"] = "pending-page"; await b.LoadHistory("a");
+            T.Equal(peer.Calls.Count, 1); T.Is(!b.historyCursor.ContainsKey("a"));
+            T.Equal(b.Messages.ForThread("a").Count, 1);
         });
         T.Add("thread-history/concurrent-callers-share-authoritative-read", async f => {
             var b = f.Bridge; var peer = f.Peer("one", "a"); b.Router.Ready.Add("a"); var gate = new TaskCompletionSource<JsonNode>(); peer.Handler = m => m.S("method") == "thread/read" ? gate.Task : Task.FromResult<JsonNode>(Page("item"));

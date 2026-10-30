@@ -104,7 +104,7 @@ internal sealed partial class BridgeRuntime
         {
             await Task.Delay(500, Cancellation);
             foreach (var c in Clients.ToArray()) c.Pump();
-            if (pendingWrites == 0) foreach (var tid in historyCursor.Keys.Concat(historyRead).Distinct().ToArray()) EventLoop.Observe(LoadHistory(tid));
+            foreach (var tid in historyCursor.Keys.Concat(historyRead).Distinct().ToArray()) EventLoop.Observe(LoadHistory(tid));
         }
     }
     public void Stop() { Router.Close(); foreach (var client in Clients.ToArray()) client.Close(); PersistOperations(); }

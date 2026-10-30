@@ -135,7 +135,7 @@ internal sealed class ProxyRouter(Configuration config, CancellationToken cancel
             SetOwner(c.Id, tid, false); externalThreads.Add(tid); return await desktop.Request(method, args!, desktopOwner);
         }
         string loaded = result.G("thread").S("id");
-        if (loaded.Length > 0 && method is "thread/start" or "thread/resume" or "thread/revert") SetOwner(c.Id, loaded, true);
+        if (loaded.Length > 0 && method is "thread/start" or "thread/resume" or "thread/revert" or "thread/rollback") SetOwner(c.Id, loaded, true);
         if (method is "thread/unsubscribe" or "thread/archive") SetOwner(c.Id, tid, false);
         if (select) preferred = c.Id;
         return result;

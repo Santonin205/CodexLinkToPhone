@@ -10,6 +10,7 @@ internal sealed class ProxyState(string instanceId, string token)
     public readonly HashSet<string> LoadedThreads = new();
     public readonly HashSet<string> Subagents = new();
     public readonly HashSet<string> InternalThreads = new();
+    public readonly Dictionary<string, string> ActiveTurns = new();
     public string ControlUrl = "", LastError = "";
     public string? UserAgent, CliVersion, CurrentThread, ActiveTurn;
     public int? UpstreamPid;
@@ -38,21 +39,21 @@ internal sealed class ProxyState(string instanceId, string token)
         return "root";
     }
     public static bool IsStatus(JsonElement status) => status.Str("type") is "active" or "idle" or "notLoaded" or "systemError";
+    public void SelectRuntime()
+    {
+        ActiveTurn = CurrentThread is not null ? ActiveTurns.GetValueOrDefault(CurrentThread) : null;
+        Busy = ActiveTurn is not null;
+    }
     public void SetThread(JsonElement thread)
     {
         if (RememberKind(thread) != "root") return;
         CurrentThread = thread.Str("id");
-        var status = thread.Get("status");
-        if (IsStatus(status))
+        if (!ActiveTurns.ContainsKey(CurrentThread) && thread.Get("turns").ValueKind == JsonValueKind.Array)
         {
-            Busy = status.Str("type") == "active";
-            if (Busy)
-            {
-                var active = thread.Get("turns").Items().LastOrDefault(turn => turn.Str("status") == "inProgress").Str("id");
-                if (active.Length > 0) ActiveTurn = active;
-            }
-            else ActiveTurn = null;
+            var latest = thread.Get("turns").Items().LastOrDefault();
+            if (latest.Str("status") == "inProgress" && latest.Str("id").Length > 0) ActiveTurns[CurrentThread] = latest.Str("id");
         }
+        SelectRuntime();
         LastThread = Json.Obj(("id", thread.Get("id")), ("name", thread.Str("name")), ("cwd", thread.Get("cwd")),
             ("source", thread.Get("source")), ("updatedAt", thread.Get("updatedAt")), ("createdAt", thread.Get("createdAt")));
     }

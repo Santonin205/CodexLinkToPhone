@@ -1,7 +1,6 @@
 import { createSubmissionState } from "../state/submission-state.js";
 
 export function createSubmissionController({
-  timeoutMs,
   send,
   persistSubmission,
   deletePersistedSubmission,
@@ -22,7 +21,6 @@ export function createSubmissionController({
   dismissNotice
 }) {
   const state = createSubmissionState();
-  let confirmationTimer = null;
   let activatedNoticeKey = "";
 
   function begin(payload, threadId, textSnapshotOverride = null, imageSnapshotOverride = null) {
@@ -36,7 +34,6 @@ export function createSubmissionController({
       return submission;
     }
     void persistSubmission(submission);
-    armConfirmationTimeout(submission);
     return submission;
   }
 
@@ -44,7 +41,6 @@ export function createSubmissionController({
     const requestId = String(payload.requestId || "");
     const submission = state.find(requestId);
     if (!submission) return false;
-    clearTimeout(confirmationTimer);
     const responseThreadId = String(payload.threadId || "");
     if (!submission.threadId && responseThreadId) bindThread(submission, responseThreadId);
 
@@ -73,7 +69,6 @@ export function createSubmissionController({
 
   function markRecoverable(message, submission = state.pending) {
     if (!submission || !state.recover(submission)) return false;
-    clearTimeout(confirmationTimer);
     activatedNoticeKey = "";
     onRecoverable(submission, message);
     return true;
@@ -106,7 +101,6 @@ export function createSubmissionController({
       markRecoverable("重试失败，草稿仍保留", submission);
       return false;
     }
-    armConfirmationTimeout(submission);
     return true;
   }
 
@@ -132,13 +126,6 @@ export function createSubmissionController({
     }
     if (confirmation?.ok) return handleResult(confirmation);
     return false;
-  }
-
-  function armConfirmationTimeout(submission) {
-    clearTimeout(confirmationTimer);
-    confirmationTimer = setTimeout(() => {
-      if (state.pending === submission) markRecoverable("发送确认超时，草稿仍保留", submission);
-    }, timeoutMs);
   }
 
   function queryResultPayload() {

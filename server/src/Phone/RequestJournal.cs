@@ -8,11 +8,21 @@ internal sealed partial class BridgeRuntime
     // Accepted message content is conversation state, not an expiring RPC receipt.
     private readonly Dictionary<string, JsonObject> acceptedUserMessages = [];
     private readonly Dictionary<string, Task<JsonObject>> inflight = [];
+    private readonly Dictionary<string, Task<JsonObject>> stopApplications = [];
     private readonly Dictionary<string, Task> writeLanes = [];
     private readonly Dictionary<string, string> writeLaneAliases = [];
     private int pendingWrites;
     private TaskCompletionSource? writesDrained;
     private Task WaitWrites() => pendingWrites == 0 ? Task.CompletedTask : (writesDrained ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+    private async Task WaitWrites(string tid)
+    {
+        string lane = "thread:" + tid;
+        lane = writeLaneAliases.GetValueOrDefault(lane) ?? lane;
+        if (writeLanes.TryGetValue(lane, out var writing))
+        {
+            try { await writing; } catch { }
+        }
+    }
     private Task<JsonObject> Enqueue(string lane, Func<Task<JsonObject>> action)
     {
         lane = writeLaneAliases.GetValueOrDefault(lane) ?? lane;
@@ -37,6 +47,7 @@ internal sealed partial class BridgeRuntime
     private void LoadOperations()
     {
         var stored = Persistence.Read(StatePath("operations.json"));
+        bool legacyJournal = stored.N("version") < 6;
         foreach (var message in stored.Arr("acceptedUserMessages"))
         {
             if (message.S("role") != "user" || MessageOrder.Thread(message) == "" || MessageOrder.Turn(message) == "" || MessageStore.ClientId(message) == "") continue;
@@ -46,14 +57,16 @@ internal sealed partial class BridgeRuntime
         }
         foreach (var r in stored.Arr("messageRequests"))
         {
-            if (r.S("requestId") == "" || r.S("clientUserMessageId") == "" || r.N("expiresAt") <= J.Now || r.S("status") is not ("accepted" or "pending" or "uncertain") || r.S("operation") is not ("send" or "edit") || r.S("payloadHash") == "") continue;
+            if (r.S("requestId") == "" || r.S("clientUserMessageId") == "" || r.N("expiresAt") <= J.Now || r.S("status") is not ("accepted" or "cancelled" or "pending" or "uncertain") || r.S("operation") is not ("send" or "edit") || r.S("payloadHash") == "") continue;
             if (r.S("status") == "accepted" && !r.G("result").B("ok")) continue;
-            var entry = r.Obj(); entry["status"] = r.S("status") == "accepted" ? "accepted" : "uncertain"; requests[r.S("requestId")] = entry;
+            var entry = r.Obj(); entry["status"] = r.S("status") is "accepted" or "cancelled" ? r.S("status") : "uncertain";
+            if (legacyJournal && entry.S("operation") == "send" && entry.S("submissionMethod") is not ("turn/start" or "turn/steer")) entry["submissionDispatchUnknown"] = true;
+            requests[r.S("requestId")] = entry;
         }
         foreach (var item in stored.Arr("discardedPlanTurns")) if (item.S("threadId") != "" && item.S("turnId") != "") Messages.DiscardedPlans.Add((item.S("threadId"), item.S("turnId")));
         foreach (var title in stored.Arr("pendingThreadTitles")) if (title.S("threadId") != "" && title.S("prompt") != "") pendingTitles[title.S("threadId")] = title.Obj();
     }
-    private void PersistOperations() => Persistence.Write(StatePath("operations.json"), J.O(("version", 5), ("updatedAt", DateTimeOffset.UtcNow.ToString("O")), ("messageRequests", J.A(requests.Values.Where(r => r.N("expiresAt") > J.Now && r.S("status") != "new"))), ("acceptedUserMessages", J.A(acceptedUserMessages.Values)), ("pendingThreadTitles", J.A(pendingTitles.Values)), ("discardedPlanTurns", J.A(Messages.DiscardedPlans.Select(p => J.O(("threadId", p.Item1), ("turnId", p.Item2)))))));
+    private void PersistOperations() => Persistence.Write(StatePath("operations.json"), J.O(("version", 6), ("updatedAt", DateTimeOffset.UtcNow.ToString("O")), ("messageRequests", J.A(requests.Values.Where(r => r.N("expiresAt") > J.Now && r.S("status") != "new"))), ("acceptedUserMessages", J.A(acceptedUserMessages.Values)), ("pendingThreadTitles", J.A(pendingTitles.Values)), ("discardedPlanTurns", J.A(Messages.DiscardedPlans.Select(p => J.O(("threadId", p.Item1), ("turnId", p.Item2)))))));
     private void RecordAcceptedUserMessage(JsonObject message)
     {
         string id = MessageStore.UserId(MessageOrder.Thread(message), MessageStore.ClientId(message));
@@ -76,8 +89,9 @@ internal sealed partial class BridgeRuntime
         foreach (string old in requests.Where(x => !inflight.ContainsKey(x.Key) && x.Value.S("status") != "pending" && x.Value.N("expiresAt") <= J.Now).Select(x => x.Key).ToArray()) requests.Remove(old);
         if (requests.TryGetValue(id, out var entry))
         {
-            if (entry.S("payloadHash") != hash || entry.S("operation") != operation || entry.S("threadId") != "" && entry.S("threadId") != tid) return Task.FromResult(Failure("request_id_conflict", "requestId 已用于另一条消息", false));
-            if (entry.S("status") == "accepted" && entry.G("result") is JsonObject accepted) return Task.FromResult(accepted.Obj());
+            // payloadHash 已包含原始目标身份；新建后绑定的 threadId 不能改变请求身份。
+            if (entry.S("payloadHash") != hash || entry.S("operation") != operation) return Task.FromResult(Failure("request_id_conflict", "requestId 已用于另一条消息", false));
+            if (entry.S("status") is "accepted" or "cancelled" && entry.G("result") is JsonObject accepted) return Task.FromResult(accepted.Obj());
             if (inflight.TryGetValue(id, out var pending)) return pending;
         }
         else
@@ -98,9 +112,17 @@ internal sealed partial class BridgeRuntime
                 var resolved = await Reconcile(request, tid);
                 if (resolved.S("status") == "accepted") return Accept(request, resolved.G("result").Obj());
                 if (resolved.S("status") == "error") return Failure(resolved.S("code"), resolved.S("message"), true, true);
+                if (request.B("submissionDispatchUnknown"))
+                    return Failure("submission_identity_unavailable", "原提交方式尚未记录，已保留请求以避免重复提交", true, true);
             }
             request["status"] = "pending"; request["threadId"] = J.Null(tid != "" ? tid : request.S("threadId")); request["expiresAt"] = J.Now + 300000; PersistOperations();
-            var response = await submit(request); return Accept(request, J.O(("ok", true), ("threadId", response.G("threadId")), ("turnId", response.G("turnId"))));
+            var response = await submit(request);
+            if (response.B("cancelled"))
+            {
+                var cancelled = J.Merge(Failure("submission_cancelled", "已取消发送", false), J.O(("cancelled", true), ("threadId", response.G("threadId"))));
+                request["status"] = "cancelled"; request.Set("result", cancelled); PersistOperations(); return cancelled;
+            }
+            return Accept(request, J.O(("ok", true), ("threadId", response.G("threadId")), ("turnId", response.G("turnId"))));
         }
         catch (Exception e)
         {
@@ -113,6 +135,43 @@ internal sealed partial class BridgeRuntime
     }
     private JsonObject Accept(JsonObject request, JsonObject result)
     { request["status"] = "accepted"; request.Set("threadId", result.G("threadId")); request.Set("result", result); request["expiresAt"] = J.Now + 300000; PersistOperations(); return result; }
+    private async Task<JsonObject> QuerySubmission(string id)
+    {
+        // 重连查询和原提交共享同一结果，不让手机永远等待已丢失的回执。
+        if (inflight.TryGetValue(id, out var pending)) return await ApplyRequestedStop(requests.GetValueOrDefault(id), await pending);
+        if (!requests.TryGetValue(id, out var request)) return Failure("request_not_found", "这条消息尚未确认发送，草稿已保留");
+        if (request.S("status") is "accepted" or "cancelled") return await ApplyRequestedStop(request, request.G("result").Obj());
+        var resolved = await Reconcile(request, request.S("threadId"));
+        if (resolved.S("status") == "accepted") return await ApplyRequestedStop(request, Accept(request, resolved.G("result").Obj()));
+        return resolved.S("status") == "not_found"
+            ? Failure("request_not_accepted", "这条消息尚未发送，草稿已保留")
+            : Failure(resolved.S("code"), resolved.S("message"), true, true);
+    }
+    private Task<JsonObject> ApplyRequestedStop(JsonObject? request, JsonObject result)
+    {
+        if (request is null || !request.B("stopRequested") || request.B("stopApplied") || result.B("cancelled")) return Task.FromResult(result);
+        string tid = result.S("threadId", request.S("threadId")), turn = result.S("turnId");
+        if (tid == "" || turn == "") return Task.FromResult(result);
+        string id = request.S("requestId");
+        if (id != "" && stopApplications.TryGetValue(id, out var pending)) return pending;
+        var task = Apply();
+        if (id == "") return task;
+        stopApplications[id] = task;
+        return RemoveStopApplication(id, task);
+
+        async Task<JsonObject> Apply()
+        {
+            await InterruptThread(tid, turn);
+            request["stopApplied"] = true;
+            PersistOperations();
+            return result;
+        }
+    }
+    private async Task<JsonObject> RemoveStopApplication(string id, Task<JsonObject> task)
+    {
+        try { return await task; }
+        finally { if (stopApplications.GetValueOrDefault(id) == task) stopApplications.Remove(id); }
+    }
     private async Task<JsonObject> Reconcile(JsonObject request, string target)
     {
         string tid = request.S("threadId", target), cid = request.S("clientUserMessageId");

@@ -15,6 +15,11 @@ input.on('line', line => {
     case 'test/delay': setTimeout(() => send({ id: message.id, result: { thread: {
       id: p.threadId || 'late-thread', name: '', status: { type: 'idle' }, turns: []
     } } }), p.delay || 100); break;
+    case 'turn/start':
+    case 'turn/steer':
+      send({ method: 'test/submission-received', params: { method: message.method, threadId: p.threadId, clientUserMessageId: p.clientUserMessageId } });
+      setTimeout(() => send({ id: message.id, result: { accepted: true } }), p.delayMs || 500);
+      break;
     case 'test/approval':
       send({ id: p.requestId, method: 'item/commandExecution/requestApproval', params: { threadId: 'wire-thread' } });
       send({ id: message.id, result: {} }); break;

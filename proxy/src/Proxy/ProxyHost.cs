@@ -15,6 +15,14 @@ internal sealed partial class ProxyHost : IAsyncDisposable
     private sealed record ParentRequest(string Method, JsonElement Parameters, long CreatedAt);
     private sealed record ControlRequest(ControlPeer Peer, JsonElement Id, string Method, JsonElement Parameters,
         bool SelectThread, long Deadline);
+    private sealed class Submission(string identity, string fingerprint, ControlRequest request, string upstreamKey)
+    {
+        public string Identity = identity, Fingerprint = fingerprint, UpstreamKey = upstreamKey;
+        public string Method = request.Method;
+        public JsonElement Parameters = request.Parameters;
+        public bool SelectThread = request.SelectThread;
+        public List<ControlRequest> Waiters = [request];
+    }
     private sealed record Abandoned(ControlRequest Request, long ExpiresAt);
     private sealed record ServerRequest(JsonElement Request, long Sequence);
     private readonly ProxyOptions options;
@@ -31,6 +39,10 @@ internal sealed partial class ProxyHost : IAsyncDisposable
     private readonly Dictionary<string, ParentRequest> parentPending = new();
     private readonly Dictionary<string, ControlRequest> controlPending = new();
     private readonly Dictionary<string, Abandoned> abandoned = new();
+    private readonly Dictionary<string, Submission> submissions = new();
+    private readonly Dictionary<string, Submission> submissionPending = new();
+    private readonly Dictionary<string, (string Fingerprint, JsonElement Response)> completedSubmissions = new();
+    private readonly Queue<string> completedSubmissionOrder = new();
     private readonly Dictionary<string, ServerRequest> serverPending = new();
     private readonly Dictionary<string, JsonElement> controlResponded = new();
     private readonly Queue<string> respondedOrder = new();
@@ -99,6 +111,9 @@ internal sealed partial class ProxyHost : IAsyncDisposable
         finally
         {
             foreach (var (key, request) in controlPending.ToArray()) Fail(key, request, "Codex Phone 代理正在关闭", -32096);
+            foreach (var operation in submissions.Values)
+                foreach (var waiter in operation.Waiters)
+                    if (!waiter.Peer.Closed) SendError(waiter.Peer, waiter.Id, -32096, "Codex Phone 代理正在关闭");
             events.Writer.TryComplete();
             while (events.Reader.TryRead(out var pending)) pending.Done.TrySetCanceled();
         }
@@ -134,6 +149,8 @@ internal sealed partial class ProxyHost : IAsyncDisposable
         clients.Remove(peer);
         foreach (var (key, request) in controlPending.ToArray())
             if (ReferenceEquals(request.Peer, peer)) Abandon(key, request);
+        foreach (var operation in submissions.Values)
+            operation.Waiters.RemoveAll(request => ReferenceEquals(request.Peer, peer));
         return Task.CompletedTask;
     }
     private static bool IsRequest(JsonElement message) => message.Has("id") && message.Str("method").Length > 0;
@@ -181,6 +198,25 @@ internal sealed partial class ProxyHost : IAsyncDisposable
         var key = message.Get("id").Text();
         if (IsResponse(message))
         {
+            if (submissionPending.Remove(key, out var submission))
+            {
+                submissions.Remove(submission.Identity);
+                ObserveResponse(submission.Method, message, submission.Parameters, submission.SelectThread);
+                forwarding.ObserveResponse(submission.Parameters, message);
+                if (!message.Get("error").Present())
+                {
+                    completedSubmissions[submission.Identity] = (submission.Fingerprint, message.Clone());
+                    completedSubmissionOrder.Enqueue(submission.Identity);
+                    while (completedSubmissions.Count > 1000)
+                    {
+                        var expired = completedSubmissionOrder.Dequeue();
+                        completedSubmissions.Remove(expired);
+                    }
+                }
+                foreach (var waiter in submission.Waiters)
+                    if (!waiter.Peer.Closed) Send(waiter.Peer, Json.With(message, ("id", waiter.Id)));
+                return;
+            }
             if (controlPending.Remove(key, out var control))
             {
                 Send(control.Peer, Json.With(message, ("id", control.Id)));
@@ -266,12 +302,43 @@ internal sealed partial class ProxyHost : IAsyncDisposable
         var upstreamId = nextControlId--;
         var parameters = message.Get("params");
         var control = new ControlRequest(peer, id.Clone(), method, parameters.Clone(), message.Str("proxyIntent") == "select-thread", Now + options.RequestTimeoutMs);
+        if (method is "turn/start" or "turn/steer")
+        {
+            var threadId = parameters.Str("threadId").Trim();
+            var clientId = parameters.Str("clientUserMessageId").Trim();
+            if (threadId.Length > 0 && clientId.Length > 0)
+            {
+                var identity = SubmissionIdentity(method, threadId, clientId);
+                var fingerprint = Convert.ToHexString(SHA256.HashData(Json.Encode(parameters)));
+                if (submissions.TryGetValue(identity, out var pending))
+                {
+                    if (pending.Fingerprint != fingerprint) { SendError(peer, id, -32600, "相同消息标识对应了不同提交内容"); return; }
+                    pending.Waiters.Add(control);
+                    return;
+                }
+                if (completedSubmissions.TryGetValue(identity, out var completed))
+                {
+                    if (completed.Fingerprint != fingerprint) { SendError(peer, id, -32600, "相同消息标识对应了不同提交内容"); return; }
+                    Send(peer, Json.With(completed.Response, ("id", id)));
+                    return;
+                }
+                var upstreamKey = upstreamId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var submission = new Submission(identity, fingerprint, control, upstreamKey);
+                submissions[identity] = submission;
+                submissionPending[upstreamKey] = submission;
+                forwarding.Remember(method, parameters);
+                await WriteChild(Json.Encode(Json.With(message, ("id", upstreamId), ("proxyIntent", default(JsonElement)))));
+                return;
+            }
+        }
         controlPending[upstreamId.ToString(System.Globalization.CultureInfo.InvariantCulture)] = control;
         forwarding.Remember(method, parameters);
         await WriteChild(Json.Encode(Json.With(message, ("id", upstreamId), ("proxyIntent", default(JsonElement)))));
     }
     private void SendError(ControlPeer peer, JsonElement id, int code, string message) =>
         Send(peer, Json.Obj(("id", id), ("error", Json.Obj(("code", code), ("message", message)))));
+    private static string SubmissionIdentity(string method, string threadId, string clientId) =>
+        $"{method.Length}:{method}{threadId.Length}:{threadId}{clientId.Length}:{clientId}";
     private void Abandon(string key, ControlRequest request)
     {
         controlPending.Remove(key);
@@ -289,6 +356,12 @@ internal sealed partial class ProxyHost : IAsyncDisposable
         foreach (var peer in clients.Where(peer => peer.Closed).ToArray()) _ = Disconnect(peer);
         foreach (var (key, request) in controlPending.ToArray())
             if (now >= request.Deadline) Fail(key, request, $"{request.Method} 请求超时", -32098);
+        foreach (var operation in submissions.Values.ToArray())
+            foreach (var waiter in operation.Waiters.Where(waiter => now >= waiter.Deadline).ToArray())
+            {
+                SendError(waiter.Peer, waiter.Id, -32098, $"{waiter.Method} 请求超时");
+                operation.Waiters.Remove(waiter);
+            }
         foreach (var (key, value) in abandoned.ToArray()) if (now >= value.ExpiresAt) abandoned.Remove(key);
         if (now - lastStateWrite >= 5000 || stateDue > 0 && now >= stateDue) WriteState();
         return Task.CompletedTask;

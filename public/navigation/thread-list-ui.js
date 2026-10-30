@@ -69,9 +69,10 @@ export function createThreadListUI(options = {}) {
         }
         const previousDraft = snapshotDraft();
         saveDraft();
-        optimisticSwitchThread(thread.id, previousDraft);
+        const requestId = createClientId();
+        optimisticSwitchThread(thread.id, previousDraft, requestId);
         closeSidebar();
-        send({ type: "thread:open", threadId: thread.id, requestId: createClientId() });
+        send({ type: "thread:open", threadId: thread.id, requestId });
       });
       elements.threadList.append(button);
     }

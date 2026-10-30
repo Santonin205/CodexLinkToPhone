@@ -34,10 +34,8 @@ internal sealed partial class ProxyHost
         if (selectThread && (method is "turn/start" or "turn/steer") && parameters.Str("threadId").Length > 0)
         {
             state.CurrentThread = parameters.Str("threadId");
-            var turnId = result.Get("turn").Str("id");
-            if (turnId.Length == 0) turnId = result.Str("turnId");
-            if (turnId.Length > 0) state.ActiveTurn = turnId;
-            state.Busy = true;
+            // 轮次状态由生命周期通知维护，迟到的请求回执不能重新激活已完成轮次。
+            state.SelectRuntime();
             StateChanged();
         }
     }
@@ -59,21 +57,21 @@ internal sealed partial class ProxyHost
         else if (method == "turn/started" && threadId.Length > 0 && !state.Subagents.Contains(threadId))
         {
             state.CurrentThread ??= threadId;
-            if (threadId != state.CurrentThread) return;
-            state.ActiveTurn = parameters.Get("turn").Get("id").Present() ? parameters.Get("turn").Str("id") : null;
-            state.Busy = true;
+            var turnId = parameters.Get("turn").Str("id");
+            if (turnId.Length == 0) return;
+            state.ActiveTurns[threadId] = turnId;
+            state.SelectRuntime();
             StateChanged();
         }
         else if (method == "turn/completed" && threadId.Length > 0 && !state.Subagents.Contains(threadId))
         {
-            if (threadId != state.CurrentThread) return;
-            state.ActiveTurn = null; state.Busy = false; StateChanged();
+            if (state.ActiveTurns.GetValueOrDefault(threadId) == parameters.Get("turn").Str("id")) state.ActiveTurns.Remove(threadId);
+            state.SelectRuntime(); StateChanged();
         }
         else if (method == "thread/status/changed" && threadId.Length > 0 && !state.Subagents.Contains(threadId) && ProxyState.IsStatus(parameters.Get("status")))
         {
             if (threadId != state.CurrentThread) return;
-            state.Busy = parameters.Get("status").Str("type") == "active";
-            if (!state.Busy) state.ActiveTurn = null;
+            // 线程状态不携带轮次身份，不能据此结束或创建轮次。
             StateChanged();
         }
         else if (method == "serverRequest/resolved") serverPending.Remove(parameters.Get("requestId").Text());

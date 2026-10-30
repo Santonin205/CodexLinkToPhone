@@ -8,7 +8,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import readline from "node:readline";
-import { chromium } from "@playwright/test";
+import { chromium } from "../fixtures/playwright.mjs";
 import { decodeResponseAnnotations } from "../../public/overlays/response-annotations.js";
 import { createPhoneReceiver } from "../../public/transport/phone-receiver.js";
 
@@ -573,7 +573,9 @@ try {
     await inlineEditor.locator(".inlineMessageEditorSubmit").click();
     await page.waitForFunction(({ oldText, editedText }) => {
       const bodyText = document.querySelector("#messages")?.innerText || "";
-      return bodyText.includes(editedText) && !bodyText.includes(oldText) && document.querySelectorAll(".message.user .messageImage").length === 0;
+      return bodyText.includes(editedText) && !bodyText.includes(oldText)
+        && document.querySelectorAll(".message.user .messageImage").length === 0
+        && document.querySelectorAll(".inlineMessageEditor").length === 0;
     }, { oldText: fixture.oldText, editedText }, { timeout: 10_000 });
     const requests = (await readFakeLog()).slice(before.length).filter((entry) => entry.type === "request" && entry.params?.threadId === fixture.threadId);
     const reverts = requests.filter((entry) => entry.method === "thread/revert");
@@ -734,9 +736,19 @@ try {
     await page.getByRole("button", { name: "发送", exact: true }).click();
     await assertClearedComposer();
 
+    await waitFor(async () => (await readFakeLog()).find(entry =>
+      entry.type === "request" && entry.method === "turn/start"
+      && entry.params?.input?.some(input => input?.type === "text" && input.text === "断线重发只发送一次")
+    ), 5000, "submission reached fake app-server before disconnect");
+    await page.evaluate(() => window.__recoveryTest.sockets.at(-1).close());
+    await page.waitForFunction(() => window.__recoveryTest.sockets.at(-1)?.readyState === WebSocket.CLOSED);
     await context.setOffline(true);
-    await page.waitForTimeout(520);
-    await assertClearedComposer();
+    await page.waitForFunction(() => {
+      const recoveredDraft = document.querySelector("#promptInput").value === "断线重发只发送一次"
+        && document.querySelectorAll("#attachmentTray .attachmentItem").length === 1;
+      const acceptedMessage = document.querySelector("#messages")?.innerText.includes("断线重发只发送一次");
+      return recoveredDraft || acceptedMessage;
+    });
     await context.setOffline(false);
 
     await page.waitForFunction(() => {
@@ -793,6 +805,34 @@ try {
     assert.equal(await input.evaluate(node => node.getBoundingClientRect().height), expandedHeight);
     await input.fill("");
     assert(Math.abs(await input.evaluate(node => node.getBoundingClientRect().height) - emptyHeight) <= 1);
+  });
+
+  await runStep("停止回执丢失后按原轮次恢复并释放输入", async () => {
+    await createNewThreadFromUi();
+    const text = "停止回执断线恢复";
+    await page.locator("#promptInput").fill(text);
+    await page.getByRole("button", { name: "发送", exact: true }).click();
+    const start = await waitFor(async () => (await readFakeLog()).find(entry => entry.method === "turn/start" && entry.params?.input?.some(input => input.text === text)), 5000, "stop recovery turn start");
+    const threadId = start.params.threadId;
+    await page.waitForFunction(() => document.body.classList.contains("isBusy") && document.querySelector("#sendBtn")?.getAttribute("aria-label") === "停止生成");
+    const turns = await parentRequest("thread/turns/list", { threadId, cursor: null, limit: 20, itemsView: "summary", sortDirection: "desc" });
+    const expectedTurnId = turns.result?.data?.[0]?.id;
+    assert(expectedTurnId, "停止请求必须绑定已知轮次身份");
+    await parentRequest("test/set-interrupt-delay", { respondMs: 10_000, completeMs: 0 });
+    await page.getByRole("button", { name: "停止生成", exact: true }).click();
+    await waitFor(async () => (await readFakeLog()).find(entry => entry.method === "turn/interrupt" && entry.params?.threadId === threadId), 5000, "interrupt dispatched");
+    await context.setOffline(true);
+    await page.evaluate(() => window.__recoveryTest.sockets.at(-1).close());
+    await parentRequest("test/complete-phone-turn", { threadId });
+    await page.waitForTimeout(300);
+    await context.setOffline(false);
+    await page.waitForFunction(() => !document.body.classList.contains("codexDisconnected"), null, { timeout: 10_000 });
+    await page.locator("#promptInput").fill("停止后继续输入");
+    await page.waitForFunction(() => !document.querySelector("#sendBtn")?.disabled, null, { timeout: 5000 });
+    const interrupts = (await readFakeLog()).filter(entry => entry.method === "turn/interrupt" && entry.params?.threadId === threadId);
+    assert.equal(interrupts.length, 1, "目标轮次已结束后重连不能重复停止其他轮次");
+    assert.equal(interrupts[0].params.turnId, expectedTurnId, "重连沿用原停止目标");
+    await parentRequest("test/set-interrupt-delay", { respondMs: 0, completeMs: 0 });
   });
 
   await runStep("发送成功后延迟草稿读取不能把原文灌回输入框", async () => {
@@ -1159,11 +1199,14 @@ try {
     await context.setOffline(false);
     await page.waitForFunction(() => !document.querySelector("#sendBtn").disabled);
     await page.locator("#sendBtn").click();
-    await waitFor(async () => (await readFakeLog()).find(entry => entry.method === "turn/start" && entry.params?.threadId === "thread-annotations" && entry.params.input.some(input => input.text?.includes("断线注释必须保留"))), 5000, "annotation retry");
+    const isAnnotationRetry = entry => entry.method === "turn/start" || entry.method === "turn/steer"
+      ? entry.params?.threadId === "thread-annotations" && entry.params.input.some(input => input.text?.includes("断线注释必须保留"))
+      : false;
+    await waitFor(async () => (await readFakeLog()).find(isAnnotationRetry), 5000, "annotation retry");
     await parentRequest("test/complete-phone-turn", { threadId: "thread-annotations" });
-    const starts = (await readFakeLog()).filter(entry => entry.method === "turn/start" && entry.params?.threadId === "thread-annotations" && entry.params.input.some(input => input.text?.includes("断线注释必须保留")));
-    assert.equal(starts.length, 1);
-    assert.equal(starts[0].params.input.filter(input => input.type === "localImage").length, 1);
+    const submissions = (await readFakeLog()).filter(isAnnotationRetry);
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].params.input.filter(input => input.type === "localImage").length, 1);
     await page.waitForFunction(() => document.querySelectorAll("#responseAnnotationTray .responseAnnotationChip").length === 0);
   });
 
@@ -1175,8 +1218,14 @@ try {
     await assertClearedComposer();
 
     await page.waitForFunction(() => {
+      const input = document.querySelector("#promptInput");
       const button = document.querySelector("#sendBtn");
-      return !button.classList.contains("isSending") && !button.disabled;
+      return input.value === "失败图片发送"
+        && !input.readOnly
+        && document.querySelectorAll("#attachmentTray .attachmentItem").length === 1
+        && !button.classList.contains("isSending")
+        && !button.classList.contains("isStop")
+        && !button.disabled;
     }, null, { timeout: 5000 });
     const facts = await page.evaluate(() => ({
       text: document.querySelector("#promptInput").value,
@@ -1429,7 +1478,7 @@ async function startBrowser(url) {
   await page.addInitScript((receiverSource) => {
     const createReceiver = new Function(`return (${receiverSource})`)();
     const NativeWebSocket = window.WebSocket;
-    const observed = window.__recoveryTest = { sockets: [], states: [], messageIds: {} };
+    const observed = window.__recoveryTest = { sockets: [], states: [], closes: [], messageIds: {} };
     window.WebSocket = class extends NativeWebSocket {
       constructor(...args) {
         super(...args);
@@ -1441,6 +1490,7 @@ async function startBrowser(url) {
           if (value.type === "state") observed.states.push({ revision: value.state.threadRevision, epoch: value.state.app.bridgeEpoch, threadId: value.state.currentThreadId });
         } });
         this.addEventListener("message", (event) => receiver.accept(JSON.parse(event.data)));
+        this.addEventListener("close", event => observed.closes.push({ code: event.code, readyState: this.readyState, url: this.url }));
       }
     };
   }, createPhoneReceiver.toString());
@@ -1549,7 +1599,7 @@ async function assertClearedComposer() {
     const button = document.querySelector("#sendBtn");
     const spinner = button?.querySelector(".sendSpinner");
     return input?.value === "" && document.querySelectorAll("#attachmentTray .attachmentItem").length === 0 &&
-      button?.disabled && getComputedStyle(spinner).display === "none";
+      (button?.disabled || button?.classList.contains("isStop")) && getComputedStyle(spinner).display === "none";
   }, null, { timeout: 3000 });
 }
 
@@ -1601,6 +1651,8 @@ async function collectDiagnostics() {
     input: document.querySelector("#promptInput")?.value || "",
     imageCount: document.querySelectorAll("#attachmentTray .attachmentItem").length,
     sendClass: document.querySelector("#sendBtn")?.className || "",
+    sockets: window.__recoveryTest?.sockets.map(socket => socket.readyState) || [],
+    closes: window.__recoveryTest?.closes || [],
     visibleTextTail: (document.body?.innerText || "").slice(-1200)
   })).catch((error) => ({ pageError: error.message })) : null;
   const fakeLog = await readFakeLog();
