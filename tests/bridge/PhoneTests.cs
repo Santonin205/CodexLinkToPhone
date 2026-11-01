@@ -56,9 +56,9 @@ internal sealed partial class BridgeRuntime
             var turns = new JsonArray(J.O(("id", "old"), ("status", "completed"), ("items", new JsonArray())));
             var request = J.O(("clientUserMessageId", "edit-user"));
             peer.Handler = call => Task.FromResult<JsonNode>(call.S("method") switch {
-                "thread/read" => J.O(("thread", J.O(("id", "a"), ("status", J.O(("type", "idle")))))),
+                "thread/read" => J.O(("thread", J.O(("id", "a"), ("historyMode", "paginated"), ("status", J.O(("type", "idle")))))),
                 "thread/turns/list" => J.O(("data", turns)),
-                "thread/rollback" => AfterRollback(),
+                "thread/revert" => AfterRollback(),
                 "turn/start" => J.O(("turn", J.O(("id", "replacement")))),
                 "turn/interrupt" => new JsonObject(),
                 _ => throw new Exception(call.S("method"))
@@ -244,7 +244,8 @@ internal sealed partial class BridgeRuntime
                 if (method == "thread/turns/list") return Task.FromResult<JsonNode>(J.O(("data", turns)));
                 if (method is "thread/revert" or "thread/rollback")
                 {
-                    T.Equal(method, mode == "paginated" ? "thread/revert" : "thread/rollback");
+                    T.Equal(method, "thread/revert");
+                    T.Equal(message.G("params").S("beforeTurnId"), "edited");
                     rollbacks++; turns.RemoveAt(turns.Count - 1);
                     throw new BridgeException("回退成功但回执丢失", "timeout", true);
                 }
@@ -254,6 +255,14 @@ internal sealed partial class BridgeRuntime
             var payload = J.O(("requestId", "edit-lost-reply"), ("turnId", "edited"), ("text", "修改后的文字"));
             Task<JsonObject> EditRequest(JsonObject request) => b.Edit(payload, "a", phone, request, phone.Revision);
             var first = await b.Journal(payload, "a", true, EditRequest);
+            if (mode == "legacy")
+            {
+                T.Is(!first.B("ok") && !first.B("uncertain"));
+                T.Is(first.S("message").Contains("migrate-rollouts"));
+                T.Equal(rollbacks, 0); T.Equal(starts, 0); T.Equal(turns.Count, 2);
+                T.Is(b.Messages.ForThread("a").Any(m => MessageOrder.Turn(m) == "edited"));
+                return;
+            }
             T.Is(!first.B("ok") && first.B("uncertain")); T.Equal(starts, 0);
             T.Is((await b.Journal(payload, "a", true, EditRequest)).B("ok"));
             T.Equal(rollbacks, 1); T.Equal(starts, 1); T.Equal(turns.Count, 1);

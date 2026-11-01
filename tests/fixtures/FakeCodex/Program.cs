@@ -3,7 +3,7 @@ using System.Text;
 
 if (args.Length == 1 && args[0] == "--version")
 {
-    Console.WriteLine("codex-cli " + (Environment.GetEnvironmentVariable("FAKE_VERSION") ?? "0.153.4"));
+    Console.WriteLine("codex-cli " + (Environment.GetEnvironmentVariable("FAKE_VERSION") ?? "0.166.0"));
     return 0;
 }
 if (Environment.GetEnvironmentVariable("FAKE_ECHO_ARGS") is { Length: > 0 })

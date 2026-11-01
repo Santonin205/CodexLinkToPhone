@@ -122,12 +122,12 @@ internal sealed partial class BridgeRuntime
         else if (index == turns.Length - 1 && index >= 0)
         {
             if (thread.G("status").S("type") == "active" || turns[^1].S("status") == "inProgress") throw new BridgeException("当前会话仍在运行，停止后才能编辑", "thread_busy");
+            // 新版 CLI 只支持分页历史回退；旧历史须先用官方工具迁移。
+            if (thread.S("historyMode") != "paginated")
+                throw new BridgeException("此会话仍使用旧历史格式，请关闭该会话后用 Codex 的 migrate-rollouts 迁移，再重新打开编辑", "history_migration_required", false, false);
             request["editRollbackAttempted"] = true; PersistOperations();
-            // Revert addresses paginated history by turn ID. Non-paginated
-            // threads use rollback, even when their turns were read in pages.
-            bool paginated = thread.S("historyMode") == "paginated";
-            var response = await Router.Request(paginated ? "thread/revert" : "thread/rollback",
-                paginated ? J.O(("threadId", tid), ("beforeTurnId", turn)) : J.O(("threadId", tid), ("numTurns", turns.Length - index)), select: true);
+            var response = await Router.Request("thread/revert",
+                J.O(("threadId", tid), ("beforeTurnId", turn)), select: true);
             if (response.G("thread").S("id") != tid) throw new BridgeException("会话回退结果不完整", "edit_revert_incomplete", true);
             var retained = J.Merge(thread, response.G("thread")); retained["turns"] = J.A(turns.Take(index)); Revert(tid, turn, retained);
             request["editRollbackApplied"] = true; request["editRollbackTurnCount"] = index; request["editRollbackLastTurnId"] = index > 0 ? turns[index - 1].S("id") : ""; PersistOperations();

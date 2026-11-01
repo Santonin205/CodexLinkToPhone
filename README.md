@@ -16,9 +16,11 @@
 
 日常运行使用原生 EXE，无需安装 Node.js 或 .NET 运行库。Node.js 用于测试和可选的 npm 管理命令。手机桥从磁盘读取 `public/`，修改网页后刷新即可。
 
+当前 CLI 的消息编辑使用 `thread/revert`，手机新建会话显式启用分页历史。旧格式会话须先关闭并用官方 `codex migrate-rollouts --apply --thread <会话ID>` 迁移，再重新打开编辑；不要迁移正在运行的会话。
+
 ## 环境要求
 
-- Windows x64；当前适配 VSCode 扩展 `openai.chatgpt 26.901.22334` 和 `codex-cli 0.153.4`，启动时校验版本。
+- Windows x64；当前适配 VSCode 扩展 `openai.chatgpt 26.1021.22027` 和 `codex-cli 0.166.0`，启动时校验版本。
 - 构建需要 Visual Studio C++ x64 工具链、Windows SDK、CMake 3.20+、.NET SDK `10.0.401` 或同一 `10.0.4xx` 系列的更高补丁版本。
 - 助手依赖 nlohmann/json 3.12.0，头文件和 MIT 许可证随源码保存在 `assistant/third_party/`，构建无需另外下载。
 - 运行测试另需 Node.js 20+ 和 Microsoft Edge；npm 开发依赖由 `package-lock.json` 锁定。

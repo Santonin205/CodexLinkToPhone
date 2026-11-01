@@ -1200,7 +1200,7 @@ try {
     assert(refreshedCardIndex > refreshedFinalIndex, "刷新后完成态 diff 卡片仍应跟在最终助手回复之后");
   });
 
-  for (const historyMode of ["paginated", "legacy", null]) {
+  for (const historyMode of ["paginated"]) {
     const mode = historyMode || "unspecified";
     const rollbackMethod = historyMode === "paginated" ? "thread/revert" : "thread/rollback";
     await runStep(`${mode}: 电脑端回退后修改重发只保留新消息`, async () => {
@@ -1791,7 +1791,7 @@ async function startProxy(options = {}) {
       clientInfo: {
         name: "Visual Studio Code",
         title: "Codex Extension",
-        version: "26.901.22334"
+        version: "26.1021.22027"
       },
       capabilities: {
         experimentalApi: true,

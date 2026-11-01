@@ -45,7 +45,7 @@ try {
   readline.createInterface({ input: proxy.stdout, crlfDelay: Infinity }).on("line", (line) => {
     try { parentLines.push(JSON.parse(line)); } catch {}
   });
-  proxy.stdin.write(`${JSON.stringify({ id: "1", method: "initialize", params: { clientInfo: { name: "Visual Studio Code", title: "Codex Extension", version: "26.901.22334" }, capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true, requestAttestation: false } } })}\n`);
+  proxy.stdin.write(`${JSON.stringify({ id: "1", method: "initialize", params: { clientInfo: { name: "Visual Studio Code", title: "Codex Extension", version: "26.1021.22027" }, capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true, requestAttestation: false } } })}\n`);
   await waitFor(async () => {
     const state = readProxyInstances(proxyStateFile)[0] || {};
     return state.mode === "stdio-tee" && state.upstreamConnected && state.initialized && state.controlUrl ? state : null;

@@ -153,7 +153,7 @@ async function startProxy() {
       clientInfo: {
         name: "Visual Studio Code",
         title: "Codex Extension",
-        version: "26.901.22334"
+        version: "26.1021.22027"
       },
       capabilities: {
         experimentalApi: true,

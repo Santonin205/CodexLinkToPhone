@@ -549,6 +549,8 @@ try {
       threadId: "thread-edit-ui",
       oldText: "手机画笔修改前文字"
     })).result;
+    // 验证历史先到、打开回执后到时，编辑入口仍可使用。
+    await page.evaluate(() => { window.__recoveryTest.delayNextOpenResult = true; });
     await openSidebar();
     await page.locator(`.threadItem[data-thread-id="${fixture.threadId}"]`).click();
     await waitForThreadTitle("消息编辑回归");
@@ -1438,7 +1440,7 @@ async function startProxy() {
     id: "1",
     method: "initialize",
     params: {
-      clientInfo: { name: "Visual Studio Code", title: "Codex Extension", version: "26.901.22334" },
+      clientInfo: { name: "Visual Studio Code", title: "Codex Extension", version: "26.1021.22027" },
       capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true, requestAttestation: false }
     }
   })}\n`);
@@ -1483,6 +1485,14 @@ async function startBrowser(url) {
       constructor(...args) {
         super(...args);
         observed.sockets.push(this);
+        this.addEventListener("message", event => {
+          const frame = JSON.parse(event.data);
+          if (observed.delayNextOpenResult && frame.type === "thread:open:result") {
+            observed.delayNextOpenResult = false;
+            event.stopImmediatePropagation();
+            setTimeout(() => this.dispatchEvent(new MessageEvent("message", { data: event.data })), 300);
+          }
+        });
         const receiver = createReceiver({ send: () => {}, receive: value => {
           for (const message of [...(value.state?.messages || []), ...(value.patch?.messages?.items || []), ...(value.message ? [value.message] : [])]) {
             if (message.meta?.sourceItemId) observed.messageIds[message.meta.sourceItemId] = message.id;
@@ -1653,6 +1663,8 @@ async function collectDiagnostics() {
     sendClass: document.querySelector("#sendBtn")?.className || "",
     sockets: window.__recoveryTest?.sockets.map(socket => socket.readyState) || [],
     closes: window.__recoveryTest?.closes || [],
+    bodyClass: document.body.className,
+    editButtons: [...document.querySelectorAll(".editMessageButton")].map(b => ({ html: b.outerHTML, parent: b.closest(".message")?.dataset })),
     visibleTextTail: (document.body?.innerText || "").slice(-1200)
   })).catch((error) => ({ pageError: error.message })) : null;
   const fakeLog = await readFakeLog();

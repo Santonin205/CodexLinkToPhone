@@ -24,7 +24,7 @@ const busy = await runScenario(true, false);
 assert.equal(normal.argsPreserved, true, "前置 -c 参数必须原样传给上游");
 assert.equal(normal.initializationGate, true, "初始化完成前控制请求必须被明确阻止");
 assert.equal(normal.initialized, true, "代理必须跟踪 initialize 完成状态");
-assert.equal(normal.codexCliVersion, "0.153.4", "代理必须记录当前 codex-cli 版本");
+assert.equal(normal.codexCliVersion, "0.166.0", "代理必须记录当前 codex-cli 版本");
 assert.equal(normal.autoStartRequested, true, "initialize 成功后必须通过统一管理器自动启动手机桥");
 assert.equal(normal.parentReadCurrentProtocol, true, "VSCode thread/read 必须收到当前版完整 Thread");
 assert.equal(normal.controlReadCurrentProtocol, true, "手机 thread/read 必须收到当前版完整 Thread");
@@ -99,7 +99,7 @@ async function runScenario(fakeBusy, expectAutoStart) {
         clientInfo: {
           name: "Visual Studio Code",
           title: "Codex Extension",
-          version: "26.901.22334"
+          version: "26.1021.22027"
         },
         capabilities: {
           experimentalApi: true,
@@ -190,6 +190,9 @@ async function runScenario(fakeBusy, expectAutoStart) {
     if (fakeBusy) {
       proxy.stdin.write(`${JSON.stringify({ id: 90, method: "test/status-idle", params: {} })}\n`);
       await waitFor(() => parentLines.find((line) => line.id === 90));
+      assert.equal(readProxyInstances(stateFile)[0].busy, true, "无轮次身份的 idle 通知不能结束运行中的轮次");
+      proxy.stdin.write(`${JSON.stringify({ id: 92, method: "test/turn-complete", params: {} })}\n`);
+      await waitFor(() => parentLines.find((line) => line.id === 92));
       const idleState = await waitForState((value) => value.initialized === true && value.busy === false && value.currentThreadId === "fake-thread");
       objectStatusIdleTracked = idleState.busy === false;
     }

@@ -68,7 +68,7 @@ try {
   });
   const replies = []; readline.createInterface({ input: proxy.stdout, crlfDelay: Infinity }).on('line', line => { try { replies.push(JSON.parse(line)); } catch {} });
   const ask = async (id, method, params = {}) => { proxy.stdin.write(JSON.stringify({ id, method, params }) + '\n'); return wait(() => replies.find(x => x.id === id)); };
-  const initialized = await ask('initialize', 'initialize', { clientInfo: { name: 'native-test', title: 'Native bridge integration', version: '26.901.22334' }, capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true, requestAttestation: false } });
+  const initialized = await ask('initialize', 'initialize', { clientInfo: { name: 'native-test', title: 'Native bridge integration', version: '26.1021.22027' }, capabilities: { experimentalApi: true, mcpServerOpenaiFormElicitation: true, requestAttestation: false } });
   assert.equal(initialized.error, undefined);
   await wait(async () => (await fs.readdir(proxyState)).some(f => f.endsWith('.json')));
 

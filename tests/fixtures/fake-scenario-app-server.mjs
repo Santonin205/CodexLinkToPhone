@@ -108,7 +108,7 @@ const threadA = {
   historyMode: "paginated",
   modelProvider: "openai",
   cwd: repoRoot,
-  cliVersion: "0.153.4",
+  cliVersion: "0.166.0",
   source: "vscode",
   threadSource: null,
   agentNickname: null,
@@ -215,11 +215,11 @@ async function handleLine(line) {
 
   if (message.method === "initialize") {
     if (!isCurrentInitializeParams(message.params)) {
-      respondError(message.id, "invalid 0.153.4 initialize params", -32602);
+      respondError(message.id, "invalid 0.166.0 initialize params", -32602);
       return;
     }
     respond(message.id, {
-      userAgent: "codex_vscode/0.153.4 (Windows 10.0.26100; x86_64) test",
+      userAgent: "codex_vscode/0.166.0 (Windows 10.0.26100; x86_64) test",
       codexHome: path.join(repoRoot, "tests", "build", "complex-scenarios-test", "codex-home"),
       platformFamily: "windows",
       platformOs: "windows"
@@ -2128,7 +2128,7 @@ function createPhoneThread(id = "") {
     historyMode: "paginated",
     modelProvider: "openai",
     cwd: repoRoot,
-    cliVersion: "0.153.4",
+    cliVersion: "0.166.0",
     source: "appServer",
     threadSource: null,
     agentNickname: null,

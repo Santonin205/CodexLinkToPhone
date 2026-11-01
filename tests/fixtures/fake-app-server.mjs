@@ -49,7 +49,7 @@ function handleMessage(line, send) {
 
   if (message && Object.prototype.hasOwnProperty.call(message, "id")) {
     if (message.method === "initialize" && !isCurrentInitializeParams(message.params)) {
-      send({ id: message.id, error: { code: -32602, message: "invalid 0.153.4 initialize params" } });
+      send({ id: message.id, error: { code: -32602, message: "invalid 0.166.0 initialize params" } });
       return;
     }
     if (message.method === "test/status-idle") {
@@ -60,6 +60,9 @@ function handleMessage(line, send) {
           status: { type: "idle" }
         }
       });
+    }
+    if (message.method === "test/turn-complete") {
+      send({ method: "turn/completed", params: { threadId: "fake-thread", turn: { ...fakeTurn("fake-turn"), status: "completed" } } });
     }
     if (message.method === "test/subagent-events") {
       const subagentThread = fakeThread("fake-subagent-thread", {
@@ -99,7 +102,7 @@ function handleMessage(line, send) {
     let result = {};
     if (message.method === "initialize") {
       result = {
-        userAgent: "codex_vscode/0.153.4 (Windows 10.0.26100; x86_64) test",
+        userAgent: "codex_vscode/0.166.0 (Windows 10.0.26100; x86_64) test",
         codexHome: path.join(root, "tests/build", "proxy-test", "codex-home"),
         platformFamily: "windows",
         platformOs: "windows"
@@ -169,7 +172,7 @@ function fakeThread(id, overrides = {}) {
     status: { type: "idle" },
     path: null,
     cwd: root,
-    cliVersion: "0.153.4",
+    cliVersion: "0.166.0",
     source: "vscode",
     threadSource: null,
     agentNickname: null,

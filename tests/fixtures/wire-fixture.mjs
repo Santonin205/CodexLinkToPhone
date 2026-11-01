@@ -7,7 +7,7 @@ input.on('line', line => {
   if (!message.method) { send({ method: 'test/responseSeen', params: message }); return; }
   const p = message.params || {};
   switch (message.method) {
-    case 'initialize': send({ id: message.id, result: { userAgent: 'codex_cli_rs/0.153.4' } }); break;
+    case 'initialize': send({ id: message.id, result: { userAgent: 'codex_cli_rs/0.166.0' } }); break;
     case 'test/echo': send({ id: message.id, result: p }); break;
     case 'test/active':
       send({ method: 'turn/started', params: { threadId: 'wire-thread', turn: { id: 'running', status: 'inProgress', items: [] } } });
