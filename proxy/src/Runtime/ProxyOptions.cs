@@ -2,8 +2,8 @@ namespace CodexPhoneProxy.Runtime;
 
 internal sealed record ProxyOptions(string Root, string Codex, string StatePath, string LogPath, string Manager)
 {
-    public const string ExtensionVersion = "26.1021.22027";
-    public const string CodexVersion = "0.166.0";
+    public const string ExtensionVersion = "26.1111.21308";
+    public const string CodexVersion = "0.170.0";
     public bool AutoStart { get; } = (Env("CODEX_PHONE_AUTO_START") ?? "1").ToLowerInvariant() is "1" or "true" or "yes";
     public int HistoryCount { get; } = Limit("CODEX_PROXY_CONTROL_HISTORY_LIMIT", 2500, 100);
     public int HistoryBytes { get; } = Limit("CODEX_PROXY_CONTROL_HISTORY_MAX_BYTES", 16 * 1024 * 1024, 4 * 1024 * 1024);

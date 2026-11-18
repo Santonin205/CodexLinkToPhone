@@ -16,7 +16,7 @@ const run = path.join(root, "tests/build/current-cli", String(Date.now()));
 const home = path.join(run, "codex-home"), registry = path.join(run, "instances");
 await fs.mkdir(home, { recursive: true });
 await fs.mkdir(registry);
-const cli = process.env.CODEX_COMPAT_CLI || path.join(process.env.USERPROFILE, ".vscode/extensions/openai.chatgpt-26.1021.22027/bin/windows-x86_64/codex.exe");
+const cli = process.env.CODEX_COMPAT_CLI || path.join(process.env.USERPROFILE, ".vscode/extensions/openai.chatgpt-26.1111.21308/bin/windows-x86_64/codex.exe");
 const proxyExe = process.env.PROXY_TEST_EXE || path.join(root, "proxy/dist/codex-phone.exe");
 const bridgeExe = process.env.BRIDGE_TEST_EXE || path.join(root, "server/dist/codex-phone-bridge.exe");
 const execute = promisify(execFile), children = [], sockets = [];
@@ -62,7 +62,7 @@ try {
   const messages = []; evidence.upstream = messages; let nextId = 0;
   readline.createInterface({ input: proxy.stdout }).on("line", line => messages.push(JSON.parse(line)));
   async function ask(method, params) { const id = ++nextId; proxy.stdin.write(JSON.stringify({ id, method, params }) + "\n"); const value = await wait(() => messages.find(m => m.id === id), method); assert(!value.error, JSON.stringify(value.error)); return value.result; }
-  const init = await ask("initialize", { clientInfo: { name: "codex-phone-current-cli", version: "26.1021.22027" }, capabilities: { experimentalApi: true, extensions: { "openai/form": { form: {} } }, mcpServerOpenaiFormElicitation: true, requestAttestation: false } });
+  const init = await ask("initialize", { clientInfo: { name: "codex-phone-current-cli", version: "26.1111.21308" }, capabilities: { experimentalApi: true, extensions: { "openai/form": { form: {} } }, mcpServerOpenaiFormElicitation: true, requestAttestation: false } });
   proxy.stdin.write(JSON.stringify({ method: "initialized" }) + "\n"); facts.userAgent = init.userAgent;
   const thread = (await ask("thread/start", { cwd: run, model: "compat-model", modelProvider: "compat", historyMode: "paginated", approvalPolicy: "never", sandbox: "read-only" })).thread;
   const turn = (await ask("turn/start", { threadId: thread.id, input: [{ type: "text", text: "桌面原始消息", text_elements: [] }] })).turn;
