@@ -25,13 +25,13 @@ std::string Runtime::Fingerprint() const {
         std::to_string(options_.port) + "\n" + Config("relay.reconnect_delay_ms", "2000") + "\n" + secret);
 }
 void Runtime::CheckExtension() const {
-    const auto extension = fs::path(Environment(L"USERPROFILE")) / ".vscode/extensions/openai.chatgpt-26.1111.21308";
-    if (Text(ReadJson(extension / "package.json"), "version") != "26.1111.21308")
-        throw std::runtime_error("当前扩展版本不匹配，需要 openai.chatgpt 26.1111.21308");
+    const auto extension = fs::path(Environment(L"USERPROFILE")) / ".vscode/extensions/openai.chatgpt-26.1209.22210";
+    if (Text(ReadJson(extension / "package.json"), "version") != "26.1209.22210")
+        throw std::runtime_error("当前扩展版本不匹配，需要 openai.chatgpt 26.1209.22210");
     const auto cli = extension / "bin/windows-x86_64/codex.exe";
     const auto version = RunCommand(cli, {L"--version"}, options_.root, {}, 10000);
-    if (version.exitCode || Trim(version.output) != "codex-cli 0.170.0")
-        throw std::runtime_error("当前 codex-cli 版本不匹配，需要 0.170.0");
+    if (version.exitCode || Trim(version.output) != "codex-cli 0.177.3")
+        throw std::runtime_error("当前 codex-cli 版本不匹配，需要 0.177.3");
 }
 void Runtime::EnsureProxy() const {
     const auto project = options_.root / "proxy";

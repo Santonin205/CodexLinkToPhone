@@ -25,7 +25,7 @@ async function start(name, real) {
   const dir = path.join(out, `${name}-${Date.now()}`);
   await fs.mkdir(dir);
   const registry = path.join(dir, 'instances');
-  const originalCodex = path.join(process.env.USERPROFILE, '.vscode/extensions/openai.chatgpt-26.1111.21308/bin/windows-x86_64/codex.exe');
+  const originalCodex = path.join(process.env.USERPROFILE, '.vscode/extensions/openai.chatgpt-26.1209.22210/bin/windows-x86_64/codex.exe');
   const env = { ...process.env, ...fixtureEnvironment, CODEX_PHONE_REPO_ROOT: root, CODEX_PROXY_REPO_ROOT: root,
     CODEX_PHONE_REAL_CODEX_EXE: real ? originalCodex : fake, REAL_CODEX_BIN: fake,
     FAKE_NODE: process.execPath, FAKE_SCRIPT: path.join(root, 'tests/fixtures/wire-fixture.mjs'),
@@ -99,7 +99,7 @@ try {
   const response = await waitFor(() => messages.find(message => message.id === 'real-phone-list'));
   assert(!response.error, JSON.stringify(response.error)); assert(Array.isArray(response.result.data));
   ws.terminate();
-  report.realUpstream = { version: '0.170.0', desktopThreadList: true, controlThreadList: true, isolatedCodexHome: true };
+  report.realUpstream = { version: '0.177.3', desktopThreadList: true, controlThreadList: true, isolatedCodexHome: true };
 } finally { await real.stop(); }
 await fs.writeFile(path.join(out, 'result.json'), JSON.stringify(report, null, 2));
 console.log(JSON.stringify(report, null, 2));
