@@ -1,15 +1,47 @@
 import { escapeAttribute, escapeHtml, linkify } from "./text-utils.js";
 
-export function renderMarkdown(source) {
+function renderMath(source, displayMode) {
+  return globalThis.katex.renderToString(source.trim(), {
+    displayMode, output: "html", throwOnError: false, strict: "ignore"
+  });
+}
+
+// 只在解析器确认的块之间截断，代码和公式内部也可能包含空行。
+const streamBlocks = new WeakMap();
+
+export function renderStreamingMarkdown(root, source) {
+  const text = source.replace(/\r\n?/g, "\n");
+  const previous = streamBlocks.get(root);
+  if (previous?.text === text) return;
+  const reuse = previous && text.startsWith(previous.text);
+  const start = reuse ? previous.start : 0;
+  const keep = reuse ? previous.keep : 0;
+  const next = { text, start, keep };
+  const html = renderMarkdown(text.slice(start), (offset, count) => {
+    next.start = start + offset;
+    next.keep = keep + count;
+  });
+  while (root.childElementCount > keep) root.lastElementChild.remove();
+  root.insertAdjacentHTML("beforeend", html);
+  streamBlocks.set(root, next);
+}
+
+export function renderMarkdown(source, onBoundary) {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const html = [];
   let index = 0;
+  let boundary = 0;
+  let stableCount = 0;
 
   while (index < lines.length) {
     const line = lines[index];
     if (!line.trim()) {
       index++;
       continue;
+    }
+    if (onBoundary && index && !lines[index - 1].trim()) {
+      boundary = index;
+      stableCount = html.length;
     }
 
     const fence = markdownFenceStart(line);
@@ -23,6 +55,25 @@ export function renderMarkdown(source) {
       if (index < lines.length) index++;
       html.push(renderCodeBlock(code.join("\n"), fence.language));
       continue;
+    }
+
+    const opening = line.match(/^\s*(\\\[|\$\$)/);
+    if (opening) {
+      const close = opening[1] === "$$" ? "$$" : "\\]";
+      const begin = index;
+      const formula = [line.slice(opening[0].length)];
+      while (!formula.at(-1).includes(close) && index + 1 < lines.length) formula.push(lines[++index]);
+      const body = formula.join("\n").trimEnd();
+      if (body.endsWith(close)) {
+        html.push(renderMath(body.slice(0, -2), true));
+        index++;
+        continue;
+      }
+      if (!body.includes(close)) {
+        html.push('<p>' + escapeHtml(lines.slice(begin).join("\n")).replace(/\n/g, "<br>") + '</p>');
+        break;
+      }
+      index = begin;
     }
 
     const heading = line.match(/^(#{1,6})\s+(.+)$/);
@@ -102,7 +153,8 @@ export function renderMarkdown(source) {
     html.push(`<p>${formatInlineMarkdown(paragraph.join("\n")).replace(/\n/g, "<br>")}</p>`);
   }
 
-  return html.join("");
+  if (boundary) onBoundary(lines.slice(0, boundary).join("\n").length + 1, stableCount);
+  return html.join("").trim();
 }
 
 function renderCodeBlock(code, language = "") {
@@ -144,6 +196,7 @@ function isMarkdownFenceEnd(line, fence) {
 
 function isMarkdownBlockStart(line) {
   return Boolean(markdownFenceStart(line))
+    || /^\s*(\\\[|\$\$)/.test(line)
     || /^(#{1,6})\s+/.test(line)
     || /^>\s?/.test(line)
     || /^\s*[-*+]\s+/.test(line)
@@ -215,8 +268,12 @@ export function formatInlineMarkdown(text) {
     return token;
   };
 
-  let output = escapeHtml(text);
-  output = output.replace(/`([^`]+)`/g, (_, code) => reserve(`<code class="inlineCode">${code}</code>`));
+  // 先隔离代码和公式，再转义普通文本，保留矩阵中的 & 和下标。
+  let output = text.replace(/`([^`]+)`|\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+?)\$\$|(?<![\\$])\$(?![\s$])([^\n$]+?)(?<![\s\\])\$(?![\d$])/g,
+    (_, code, inline, block, dollars, single) => code !== undefined
+      ? reserve('<code class="inlineCode">' + escapeHtml(code) + '</code>')
+      : reserve(renderMath(inline ?? block ?? dollars ?? single, block !== undefined || dollars !== undefined)));
+  output = escapeHtml(output);
   output = output.replace(/\[([^\]]+)]\(([^)\s]+)\)/g, (_, label, target) => {
     if (/^(https?:|mailto:|#)/i.test(target)) {
       return reserve(`<a href="${escapeAttribute(target)}" target="_blank" rel="noreferrer">${escapeHtml(label)}</a>`);

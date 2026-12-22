@@ -1297,7 +1297,7 @@ function handleStreamFrame(payload) {
       lastMessageKey = "";
       scheduleRender();
     }
-    queueStreamDomUpdate(String(payload.messageId), result.offset, result.delta);
+    streamDom.queue(String(payload.messageId));
   } else {
     streamDom.discardMessage(payload.messageId);
     lastMessageKey = "";
@@ -1319,10 +1319,6 @@ function applyStatePatch(patch) {
   state = messageDetails.projectState(result.state);
   cacheCurrentThreadMessages();
   return true;
-}
-
-function queueStreamDomUpdate(messageId, offset, delta) {
-  streamDom.queue(messageId, offset, delta);
 }
 
 function discardCompletedStreamDomUpdates(patch) {
@@ -1967,11 +1963,7 @@ function updateStreamingMessageNode(node, message) {
   const metaLabel = node.querySelector(".messageMeta span");
   if (metaLabel) metaLabel.textContent = `${roleLabel(message)} · 生成中`;
   const bubble = node.querySelector(".bubble");
-  if (bubble) {
-    if (annotationUI.renderStreaming(bubble, message)) return;
-    bubble.textContent = String(message.text || "");
-    bubble.dataset.streamOffset = String(message.text || "").length;
-  }
+  if (bubble) annotationUI.renderStreaming(bubble, message);
 }
 
 function updateMessageDensity() {

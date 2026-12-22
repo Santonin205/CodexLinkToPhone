@@ -76,8 +76,6 @@ export function createMessageRenderer({
     if (message.streaming && message.role === "assistant" && message.kind === "text") {
       const bubble = document.createElement("div");
       bubble.className = "bubble";
-      bubble.textContent = String(message.text || "");
-      bubble.dataset.streamOffset = String(message.text || "").length;
       annotationUI.renderStreaming(bubble, message);
       item.append(bubble);
       return item;

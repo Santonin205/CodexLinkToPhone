@@ -869,8 +869,24 @@ button.isPressed {
   padding: 2px 0;
 }
 
-.message.assistant.streaming .bubble {
-  white-space: pre-wrap;
+.bubble .katex {
+  font-size: 1.08em;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.bubble .katex-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 0.25em 0;
+  margin: 0.55em 0;
+}
+
+.bubble .katex-display > .katex {
+  width: max-content;
+  min-width: 100%;
+  text-align: center;
 }
 
 .message.user .bubble {

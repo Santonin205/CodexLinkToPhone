@@ -7,38 +7,24 @@ export function createStreamDomUpdater({
   stickMessagesToBottomSoon,
   scheduleScrollBottomButtonUpdate
 }) {
-  const pending = new Map();
+  const pending = new Set();
   let frame = null;
 
-  function queue(messageId, offset, delta) {
-    const existing = pending.get(messageId);
-    if (existing && existing.endOffset === offset) {
-      existing.delta += delta;
-      existing.endOffset += delta.length;
-    } else {
-      pending.set(messageId, { offset, delta, endOffset: offset + delta.length });
-    }
+  function queue(messageId) {
+    pending.add(messageId);
     if (frame === null) frame = requestAnimationFrame(flush);
   }
 
   function flush() {
     frame = null;
-    for (const [messageId, update] of pending) {
+    for (const messageId of pending) {
       pending.delete(messageId);
       const message = getState()?.messages?.find((entry) => String(entry.id || "") === messageId);
       const node = messages.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
       const bubble = node?.querySelector(".bubble");
       if (!message?.streaming || !node || !bubble) continue;
       node.classList.add("streaming");
-      if (annotationUI.renderStreaming(bubble, message)) continue;
-      const currentOffset = Number(bubble.dataset.streamOffset);
-      if (currentOffset === update.offset) {
-        bubble.append(document.createTextNode(update.delta));
-        bubble.dataset.streamOffset = String(update.endOffset);
-      } else if (currentOffset !== String(message.text || "").length && !annotationUI.protectsMessage(messageId)) {
-        bubble.textContent = String(message.text || "");
-        bubble.dataset.streamOffset = String(message.text || "").length;
-      }
+      annotationUI.renderStreaming(bubble, message);
       const metaLabel = node.querySelector(".messageMeta span");
       if (metaLabel) metaLabel.textContent = `${roleLabel(message)} · 生成中`;
     }

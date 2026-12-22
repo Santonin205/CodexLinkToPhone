@@ -1,4 +1,4 @@
-import { renderMarkdown } from "../shared/markdown.js";
+import { renderStreamingMarkdown } from "../shared/markdown.js";
 import { annotationIcon as icon } from "./response-annotation-icons.js";
 
 function button(label, name, text = "") {
@@ -505,7 +505,7 @@ export function createResponseAnnotationUI(options) {
     if (!values.length) return;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     const nodes = [];
-    while (walker.nextNode()) if (!walker.currentNode.parentElement.closest("pre, code")) nodes.push(walker.currentNode);
+    while (walker.nextNode()) if (!walker.currentNode.parentElement.closest("pre, code, .katex, .responseAnnotationReference")) nodes.push(walker.currentNode);
     for (const node of nodes) {
       const matches = [...node.textContent.matchAll(/:codex-annotation\{index="([1-9]\d*)"\}/g)];
       if (!matches.length) continue;
@@ -529,16 +529,18 @@ export function createResponseAnnotationUI(options) {
     }
   }
   function renderStreaming(root, message) {
-    if (protectedId === message.id || !responseContext(message).length || !message.text.includes(":codex")) return false;
-    let text = message.text;
+    if (protectedId && protectedId === message.id) return;
+    let text = String(message.text || "");
+    if (!text.includes(":codex") || !responseContext(message).length) {
+      renderStreamingMarkdown(root, text);
+      return;
+    }
     const index = text.lastIndexOf(":codex");
     const tail = text.slice(index);
     if (index >= 0 && !tail.includes("}") &&
         (':codex-annotation{index="'.startsWith(tail) || /^:codex-annotation\{index="\d*"?$/.test(tail))) text = text.slice(0, index);
-    root.innerHTML = renderMarkdown(text);
+    renderStreamingMarkdown(root, text);
     decorateResponse(root, message);
-    root.dataset.streamOffset = String(message.text.length);
-    return true;
   }
   async function navigate(annotation) {
     const threadId = getThreadId();
